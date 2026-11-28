@@ -197,16 +197,24 @@ impl Dashboard {
         .rect
     }
 
-    /// The theme tiles, and the custom theme's colors while Custom is chosen.
+    /// The theme tiles, and the custom theme's colors while Custom is chosen. While it is,
+    /// right-clicking another theme copies that theme's colors into it.
     fn theme_settings(&mut self, ui: &mut Ui) {
-        widgets::setting_row(
-            ui,
-            "Theme",
-            "System follows the Windows light or dark setting. Custom uses the colors you set below and keeps them while another theme is chosen.",
-            |_| {},
-        );
+        let editing = self.prefs.appearance == ThemeChoice::Custom;
+        let detail = if editing {
+            "Right-click a theme to copy its colors into Custom. Your colors are kept while another theme is chosen."
+        } else {
+            "System follows the Windows light or dark setting. Custom uses colors you set."
+        };
+        let reset = widgets::setting_row(ui, "Theme", detail, |ui| {
+            editing
+                && ui
+                    .add(Button::new("Reset", ButtonKind::Ghost).small())
+                    .on_hover_text("Reset the custom colors to Dark's")
+                    .clicked()
+        });
         let custom = self.prefs.custom_theme.unwrap_or(ThemeColors::DEFAULT);
-        let mut chosen = None;
+        let (mut chosen, mut copied) = (None, None);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(12.0, 12.0);
             for choice in ThemeChoice::ALL {
@@ -218,8 +226,17 @@ impl Dashboard {
                     choice => vec![choice.colors(true, &custom)],
                 };
                 let selected = self.prefs.appearance == choice;
-                if widgets::theme_tile(ui, choice.label(), &previews, selected).clicked() {
+                // System's colors depend on Windows, so only fixed themes can be copied.
+                let copyable =
+                    editing && !matches!(choice, ThemeChoice::System | ThemeChoice::Custom);
+                let mut tile = widgets::theme_tile(ui, choice.label(), &previews, selected);
+                if copyable {
+                    tile = tile.on_hover_text("Right-click to copy these colors into Custom");
+                }
+                if tile.clicked() {
                     chosen = Some(choice);
+                } else if copyable && tile.secondary_clicked() {
+                    copied = Some(choice);
                 }
             }
         });
@@ -231,35 +248,17 @@ impl Dashboard {
         }
         let colors = self.prefs.custom_theme.get_or_insert(ThemeColors::DEFAULT);
         let mut changed = false;
+        if let Some(theme) = copied {
+            *colors = theme.colors(true, colors);
+            changed = true;
+        } else if reset {
+            *colors = ThemeColors::DEFAULT;
+            changed = true;
+        }
         for (title, detail, rgba) in colors.fields() {
             changed |= widgets::setting_row(ui, title, detail, |ui| {
                 widgets::color_field(ui, egui::Id::new(("custom-theme", title)), title, rgba)
             });
-        }
-        let start = widgets::setting_row(
-            ui,
-            "Start from a theme",
-            "Replaces the colors above with a built-in theme's.",
-            |ui| {
-                let mut start = None;
-                // Right to left, so the themes are added in reverse to read in order.
-                for choice in ThemeChoice::ALL.into_iter().rev() {
-                    if matches!(choice, ThemeChoice::System | ThemeChoice::Custom) {
-                        continue;
-                    }
-                    if ui
-                        .add(Button::new(choice.label(), ButtonKind::Secondary).small())
-                        .clicked()
-                    {
-                        start = Some(choice);
-                    }
-                }
-                start
-            },
-        );
-        if let Some(theme) = start {
-            *colors = theme.colors(true, colors);
-            changed = true;
         }
         if changed {
             self.prefs.apply(ui.ctx());
