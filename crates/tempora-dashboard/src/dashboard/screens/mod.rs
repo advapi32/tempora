@@ -1075,7 +1075,9 @@ mod render_tests {
             let output = frame(&ctx, &mut dashboard, size);
             for label in [
                 "Start at sign-in",
-                "Appearance",
+                "Theme",
+                "Midnight",
+                "Custom",
                 "Week starts on",
                 "Idle threshold",
                 "Excluded apps",
@@ -1093,6 +1095,39 @@ mod render_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn choosing_custom_shows_its_colors_started_from_the_theme_in_use() {
+        use crate::dashboard::theme::ThemeChoice;
+        let ctx = Context::default();
+        let mut dashboard = Dashboard::for_test(&ctx);
+        dashboard.recorder = Some(status(true));
+        dashboard.nav.section(Page::Settings);
+        dashboard.prefs.choose_theme(&ctx, ThemeChoice::Midnight);
+        let output = frame(&ctx, &mut dashboard, [1100.0, 2600.0]);
+        assert!(!has(&output, "Secondary text"), "{:?}", texts(&output));
+
+        dashboard.prefs.choose_theme(&ctx, ThemeChoice::Custom);
+        let output = frame(&ctx, &mut dashboard, [1100.0, 2600.0]);
+        for label in [
+            "Background",
+            "Cards",
+            "Borders",
+            "Secondary text",
+            "Accent",
+            "Start from a theme",
+            "#0B1020",
+            "#8AA4FF",
+        ] {
+            assert!(has(&output, label), "custom {label}: {:?}", texts(&output));
+        }
+
+        // Another theme keeps the custom colors for when Custom is chosen again.
+        let custom = dashboard.prefs.custom_theme;
+        dashboard.prefs.choose_theme(&ctx, ThemeChoice::Paper);
+        dashboard.prefs.choose_theme(&ctx, ThemeChoice::Custom);
+        assert_eq!(dashboard.prefs.custom_theme, custom);
     }
 
     fn pointer_frame(

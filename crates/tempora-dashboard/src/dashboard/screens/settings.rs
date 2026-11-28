@@ -1,17 +1,17 @@
 //! Settings (`Settings` mockup). Recorder settings save immediately through `SetSettings`;
-//! appearance and week start are dashboard preferences.
+//! the theme and week start are dashboard preferences.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use chrono::Weekday;
-use eframe::egui::{self, Align, Layout, Rect, ThemePreference, Ui, vec2};
+use eframe::egui::{self, Align, Layout, Rect, Ui, vec2};
 use egui_phosphor::regular as icons;
 use tempora::model::{AppIdentity, CaptureMode, ControlRequest, Settings, database_path};
 
 use super::Popup;
 use crate::dashboard::nav::Page;
-use crate::dashboard::theme::Tokens;
+use crate::dashboard::theme::{ThemeChoice, ThemeColors, Tokens};
 use crate::dashboard::widgets::{self, Button, ButtonKind, StatusKind};
 use crate::dashboard::{APP_NAME, Dashboard, Job, format};
 
@@ -181,27 +181,7 @@ impl Dashboard {
             if changed {
                 self.save_settings(|settings| settings.launch_at_sign_in = sign_in);
             }
-            let mut appearance = self.prefs.appearance;
-            let changed = widgets::setting_row(
-                ui,
-                "Appearance",
-                "Follows the Windows light or dark setting by default.",
-                |ui| {
-                    widgets::segmented(
-                        ui,
-                        &mut appearance,
-                        &[
-                            (ThemePreference::System, "System"),
-                            (ThemePreference::Light, "Light"),
-                            (ThemePreference::Dark, "Dark"),
-                        ],
-                    )
-                },
-            );
-            if changed {
-                self.prefs.appearance = appearance;
-                self.prefs.apply(ui.ctx());
-            }
+            self.theme_settings(ui);
             let mut week = self.prefs.week_start;
             let changed = widgets::setting_row(
                 ui,
@@ -215,6 +195,75 @@ impl Dashboard {
         })
         .response
         .rect
+    }
+
+    /// The theme tiles, and the custom theme's colors while Custom is chosen.
+    fn theme_settings(&mut self, ui: &mut Ui) {
+        widgets::setting_row(
+            ui,
+            "Theme",
+            "System follows the Windows light or dark setting. Custom uses the colors you set below and keeps them while another theme is chosen.",
+            |_| {},
+        );
+        let custom = self.prefs.custom_theme.unwrap_or(ThemeColors::DEFAULT);
+        let mut chosen = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(12.0, 12.0);
+            for choice in ThemeChoice::ALL {
+                let previews = match choice {
+                    ThemeChoice::System => vec![
+                        ThemeChoice::Light.colors(false, &custom),
+                        ThemeChoice::Dark.colors(true, &custom),
+                    ],
+                    choice => vec![choice.colors(true, &custom)],
+                };
+                let selected = self.prefs.appearance == choice;
+                if widgets::theme_tile(ui, choice.label(), &previews, selected).clicked() {
+                    chosen = Some(choice);
+                }
+            }
+        });
+        if let Some(choice) = chosen {
+            self.prefs.choose_theme(ui.ctx(), choice);
+        }
+        if self.prefs.appearance != ThemeChoice::Custom {
+            return;
+        }
+        let colors = self.prefs.custom_theme.get_or_insert(ThemeColors::DEFAULT);
+        let mut changed = false;
+        for (title, detail, rgba) in colors.fields() {
+            changed |= widgets::setting_row(ui, title, detail, |ui| {
+                widgets::color_field(ui, egui::Id::new(("custom-theme", title)), title, rgba)
+            });
+        }
+        let start = widgets::setting_row(
+            ui,
+            "Start from a theme",
+            "Replaces the colors above with a built-in theme's.",
+            |ui| {
+                let mut start = None;
+                // Right to left, so the themes are added in reverse to read in order.
+                for choice in ThemeChoice::ALL.into_iter().rev() {
+                    if matches!(choice, ThemeChoice::System | ThemeChoice::Custom) {
+                        continue;
+                    }
+                    if ui
+                        .add(Button::new(choice.label(), ButtonKind::Secondary).small())
+                        .clicked()
+                    {
+                        start = Some(choice);
+                    }
+                }
+                start
+            },
+        );
+        if let Some(theme) = start {
+            *colors = theme.colors(true, colors);
+            changed = true;
+        }
+        if changed {
+            self.prefs.apply(ui.ctx());
+        }
     }
 
     fn capture_card(&mut self, ui: &mut Ui, online: bool) -> Rect {

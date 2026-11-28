@@ -283,7 +283,7 @@ pub(in crate::dashboard) fn status_pill(
     detail: Option<&str>,
 ) -> Response {
     let colors = Tokens::get(ui);
-    let color = kind.color(colors);
+    let color = kind.color(&colors);
     // Recording is the normal state: a dot and a quiet label, details on hover. Every other
     // state needs attention and gets the labeled pill.
     let quiet = kind == StatusKind::Recording;

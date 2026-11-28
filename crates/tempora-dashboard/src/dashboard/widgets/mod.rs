@@ -1,6 +1,7 @@
 mod cards;
 mod chart_parts;
 mod charts;
+mod color;
 mod controls;
 mod date;
 mod feedback;
@@ -22,6 +23,7 @@ use super::theme::{Tokens, snap};
 pub(in crate::dashboard) use cards::*;
 pub(in crate::dashboard) use chart_parts::*;
 pub(in crate::dashboard) use charts::*;
+pub(in crate::dashboard) use color::*;
 pub(in crate::dashboard) use controls::*;
 pub(in crate::dashboard) use date::*;
 pub(in crate::dashboard) use feedback::*;

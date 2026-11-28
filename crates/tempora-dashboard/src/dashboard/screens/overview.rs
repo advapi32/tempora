@@ -247,7 +247,7 @@ impl Dashboard {
             self.overview_empty(ui);
             return;
         }
-        widgets::kpi_grid(ui, &kpis(&vm, colors), if wide { 4 } else { 2 });
+        widgets::kpi_grid(ui, &kpis(&vm, &colors), if wide { 4 } else { 2 });
         self.focus_by_day(ui, &vm);
         self.top_apps(ui, &vm);
     }
