@@ -11,6 +11,9 @@ use crate::dashboard::format;
 const HOUR: i64 = 3_600_000;
 const MINUTE: i64 = 60_000;
 const SEGMENT_GAP: f32 = 2.0;
+/// The thinnest segment a stacked bar draws, in physical pixels: anything thinner rounds
+/// away to nothing.
+const MIN_SLICE_PIXELS: f32 = 1.0;
 const DIMMED: f32 = 0.2;
 /// A hovered chart column is washed with half the hover color, so the gridlines behind it
 /// still show.
@@ -264,6 +267,16 @@ fn stacked_pick_summary(bars: &[StackedBar]) -> String {
     )
 }
 
+/// Room `stacked_bars` takes above its plot, for the totals over the bars.
+const STACKED_TOP: f32 = 18.0;
+/// Room `stacked_bars` takes below its plot, for the day labels.
+const STACKED_BOTTOM: f32 = 24.0;
+
+/// The full height `stacked_bars` takes for a plot of `plot` points, labels included.
+pub(in crate::dashboard) fn stacked_bars_height(plot: f32) -> f32 {
+    plot + STACKED_TOP + STACKED_BOTTOM
+}
+
 /// Stacked daily bars with y gridlines. Bars grow in when the chart appears and move to new
 /// values when the data changes. Dragging across bars totals the days picked. Returns the
 /// index of a clicked or activated bar.
@@ -274,18 +287,16 @@ pub(in crate::dashboard) fn stacked_bars(
     height: f32,
 ) -> Option<usize> {
     const AXIS_WIDTH: f32 = 42.0;
-    const TOP: f32 = 18.0;
-    const BOTTOM: f32 = 24.0;
     let colors = Tokens::get(ui);
     let ctx = ui.ctx().clone();
     let (outer, chart) = ui.allocate_exact_size(
-        vec2(ui.available_width(), height + TOP + BOTTOM),
+        vec2(ui.available_width(), stacked_bars_height(height)),
         Sense::hover(),
     );
     let id = chart.id;
     let plot = Rect::from_min_max(
-        outer.min + vec2(AXIS_WIDTH, TOP),
-        outer.max - vec2(0.0, BOTTOM),
+        outer.min + vec2(AXIS_WIDTH, STACKED_TOP),
+        outer.max - vec2(0.0, STACKED_BOTTOM),
     );
     let max = bars
         .iter()
@@ -304,7 +315,7 @@ pub(in crate::dashboard) fn stacked_bars(
     } else {
         slot * 0.72
     };
-    let columns = plot.with_min_y(plot.top() - TOP);
+    let columns = plot.with_min_y(plot.top() - STACKED_TOP);
     // Registered before the columns, so a click still reaches the column on top of it.
     let picked = pick_bars(ui, id, columns, bars.len());
     if let Some((first, last, _)) = picked {
@@ -323,9 +334,9 @@ pub(in crate::dashboard) fn stacked_bars(
         let x = plot.left() + (index as f32 + 0.5) * slot;
         let column = Rect::from_center_size(
             pos2(x, plot.center().y),
-            vec2((slot - 2.0).max(1.0), plot.height() + TOP),
+            vec2((slot - 2.0).max(1.0), plot.height() + STACKED_TOP),
         )
-        .translate(vec2(0.0, -TOP / 2.0));
+        .translate(vec2(0.0, -STACKED_TOP / 2.0));
         let total: i64 = bar.segments.iter().map(|segment| segment.ms).sum();
         // Each series' height as a share of the axis, eased toward the data.
         let ease = Ease::GROW.staggered(index);
@@ -350,7 +361,9 @@ pub(in crate::dashboard) fn stacked_bars(
             pos2(x - bar_width / 2.0, plot.bottom() - shown * plot.height()),
             pos2(x + bar_width / 2.0, plot.bottom()),
         );
-        let slices = segment_rects(rect, &shares);
+        let min_points = MIN_SLICE_PIXELS / ui.ctx().pixels_per_point();
+        let drawn = drawn_shares(&bar.segments, &shares, axis * min_points / plot.height());
+        let slices = segment_rects(rect, &drawn);
         let response = (!bar.future).then(|| {
             let response = ui.interact(column, ui.next_auto_id(), Sense::click());
             ui.skip_ahead_auto_ids(1);
@@ -445,6 +458,31 @@ fn bar_response(ui: &mut Ui, rect: Rect, description: &str) -> Response {
 
 /// Each visible series' index and rectangle, bottom up, with a small gap between them.
 /// `shares` are the series' heights in any one unit; together they fill `rect`.
+/// The shares of the segments tall enough to draw: at least `min_ms` once fully grown.
+/// A thinner one would round away to nothing yet still take a gap, leaving an empty band
+/// in the bar; the drawn ones fill its height instead, so the bar's total stays exact. The
+/// largest segment always draws, and so does a selected one (the only ones not dimmed while
+/// others are), however small, so its slice and tooltip are there to find. Judged on the
+/// data rather than the eased shares, so no segment pops in while the bar grows.
+fn drawn_shares(segments: &[Segment], shares: &[(usize, f32)], min_ms: f32) -> Vec<(usize, f32)> {
+    let largest = segments
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, segment)| segment.ms)
+        .map(|(position, _)| position);
+    let filtered = segments.iter().any(|segment| segment.dimmed);
+    shares
+        .iter()
+        .copied()
+        .filter(|(position, _)| {
+            let segment = &segments[*position];
+            Some(*position) == largest
+                || segment.ms as f32 >= min_ms
+                || (filtered && !segment.dimmed && segment.ms > 0)
+        })
+        .collect()
+}
+
 fn segment_rects(rect: Rect, shares: &[(usize, f32)]) -> Vec<(usize, Rect)> {
     let visible: Vec<_> = shares
         .iter()
@@ -812,6 +850,44 @@ mod tests {
             .is_empty(),
             "a bar that hasn't grown yet has no slices"
         );
+    }
+
+    #[test]
+    fn segments_too_thin_to_see_take_no_gap() {
+        let segment = |name, ms| Segment {
+            color: Color32::RED,
+            ms,
+            dimmed: false,
+            name,
+        };
+        let segments = [segment("a", 60), segment("b", 1), segment("c", 30)];
+        let shares = [(0, 0.6), (1, 0.01), (2, 0.3)];
+        let drawn = drawn_shares(&segments, &shares, 5.0);
+        assert_eq!(drawn.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [0, 2]);
+        let bar = Rect::from_min_max(pos2(0.0, 0.0), pos2(40.0, 91.0));
+        let slices = segment_rects(bar, &drawn);
+        assert_eq!(slices.len(), 2);
+        assert!(
+            (slices[1].1.top() - bar.top()).abs() < 0.01,
+            "the drawn slices fill the bar"
+        );
+        // A bar of nothing but slivers still shows its largest one.
+        let tiny = drawn_shares(&segments, &shares, 100.0);
+        assert_eq!(tiny.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [0]);
+        // A selected sliver draws while the others are dimmed.
+        let selected = [
+            Segment {
+                dimmed: true,
+                ..segment("a", 60)
+            },
+            segment("b", 1),
+            Segment {
+                dimmed: true,
+                ..segment("c", 30)
+            },
+        ];
+        let drawn = drawn_shares(&selected, &shares, 5.0);
+        assert_eq!(drawn.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [0, 1, 2]);
     }
 
     #[test]

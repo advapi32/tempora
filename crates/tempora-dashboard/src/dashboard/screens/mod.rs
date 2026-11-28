@@ -1139,6 +1139,153 @@ mod render_tests {
         pointer_click(ctx, dashboard, at, egui::PointerButton::Secondary);
     }
 
+    /// Opening search swaps in a field of the same size with the same shortcut, so nothing
+    /// moves: the recorder's status beside it stays put and clear of the field's icon.
+    #[test]
+    fn opening_search_leaves_the_status_beside_it_in_place() {
+        let ctx = Context::default();
+        let mut dashboard = Dashboard::for_test(&ctx);
+        dashboard.recorder = Some(status(true));
+        let closed = frame(&ctx, &mut dashboard, [1100.0, 1600.0]);
+        let before = text_rects(&closed, "Recording")[0];
+        dashboard.open_search(&ctx);
+        let open = frame(&ctx, &mut dashboard, [1100.0, 1600.0]);
+        let after = text_rects(&open, "Recording")[0];
+        assert_eq!(before, after, "the status moved when search opened");
+        assert!(!text_rects(&open, "Ctrl K").is_empty());
+        assert_eq!(
+            text_rects(&closed, "Ctrl K"),
+            text_rects(&open, "Ctrl K"),
+            "the shortcut stays put until something is typed"
+        );
+        let hint = text_rects(&open, "Search")[0];
+        assert_eq!(
+            text_rects(&closed, "Search")[0],
+            hint,
+            "the placeholder sits where the closed control's label did"
+        );
+        // The field's icon and padding sit between the status and the hint.
+        assert!(
+            after.right() + 30.0 < hint.left(),
+            "{after:?} runs into {hint:?}"
+        );
+    }
+
+    /// A click on the open search field's shortcut keeps the caret in the field, and Ctrl+K
+    /// with search already open puts it back.
+    #[test]
+    fn clicking_the_open_search_field_keeps_typing_in_it() {
+        let ctx = Context::default();
+        let mut dashboard = Dashboard::for_test(&ctx);
+        dashboard.recorder = Some(status(true));
+        frame(&ctx, &mut dashboard, [1100.0, 1600.0]);
+        dashboard.open_search(&ctx);
+        let open = pointer_frame(&ctx, &mut dashboard, vec![]);
+        let field = egui::Id::new(crate::dashboard::shell::SEARCH_FIELD);
+        let badge = text_rects(&open, "Ctrl K")[0].center();
+        pointer_click(&ctx, &mut dashboard, badge, egui::PointerButton::Primary);
+        pointer_frame(&ctx, &mut dashboard, vec![]);
+        assert!(
+            ctx.memory(|memory| memory.has_focus(field)),
+            "the badge took the caret"
+        );
+        ctx.memory_mut(|memory| memory.surrender_focus(field));
+        dashboard.open_search(&ctx);
+        pointer_frame(&ctx, &mut dashboard, vec![]);
+        assert!(
+            ctx.memory(|memory| memory.has_focus(field)),
+            "Ctrl+K didn't refocus"
+        );
+    }
+
+    /// In a restored window, every point of the Close button outside the resize edges and
+    /// corner closes the window; none of it is left to drag.
+    #[test]
+    fn close_answers_right_up_to_the_resize_corner() {
+        let ctx = Context::default();
+        let mut dashboard = Dashboard::for_test(&ctx);
+        dashboard.recorder = Some(status(true));
+        frame(&ctx, &mut dashboard, [1100.0, 1600.0]);
+        // Beside the 12 pt corner, below the 5 pt top edge.
+        let at = pos2(1100.0 - 23.0, 8.0);
+        let event = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        pointer_frame(&ctx, &mut dashboard, vec![egui::Event::PointerMoved(at)]);
+        pointer_frame(&ctx, &mut dashboard, vec![event(true)]);
+        let release = pointer_frame(&ctx, &mut dashboard, vec![event(false)]);
+        let closed = release.viewport_output.values().any(|viewport| {
+            viewport
+                .commands
+                .iter()
+                .any(|command| matches!(command, egui::ViewportCommand::Close))
+        });
+        assert!(closed, "a click at {at:?} didn't close the window");
+    }
+
+    /// The title bar's extra hit areas (beside the resize corner on Close, the frame around
+    /// the open search text) take clicks only: the keyboard stops on each control once.
+    #[test]
+    fn title_bar_controls_are_one_keyboard_stop_each() {
+        let ctx = Context::default();
+        let mut dashboard = Dashboard::for_test(&ctx);
+        dashboard.recorder = Some(status(true));
+        frame(&ctx, &mut dashboard, [1100.0, 1600.0]);
+        dashboard.open_search(&ctx);
+        let open = pointer_frame(&ctx, &mut dashboard, vec![]);
+        let search = text_rects(&open, "Search")[0];
+        pointer_frame(&ctx, &mut dashboard, vec![]);
+        ctx.viewport(|viewport| {
+            let stops: Vec<_> = viewport
+                .prev_pass
+                .widgets
+                .layers()
+                .flat_map(|(_, widgets)| widgets.iter())
+                .filter(|widget| widget.sense.is_focusable())
+                .map(|widget| widget.rect)
+                .collect();
+            let caption = stops
+                .iter()
+                .filter(|rect| rect.top() < 48.0 && rect.left() >= 1100.0 - 3.0 * 46.0)
+                .count();
+            assert_eq!(caption, 3, "one stop per caption button: {stops:?}");
+            let in_search = stops
+                .iter()
+                .filter(|rect| rect.top() < 48.0 && rect.intersects(search))
+                .count();
+            assert_eq!(in_search, 1, "one stop in the search field: {stops:?}");
+        });
+    }
+
+    /// The nav's tabs share the title bar's center line with the search field, so its track
+    /// fits inside the bar instead of hanging over its bottom edge.
+    #[test]
+    fn nav_tabs_are_centered_in_the_title_bar() {
+        let ctx = Context::default();
+        let mut dashboard = Dashboard::for_test(&ctx);
+        dashboard.recorder = Some(status(true));
+        let output = frame(&ctx, &mut dashboard, [1100.0, 1600.0]);
+        // The topmost match: "Overview" is also the page's heading.
+        let center = |label: &str| {
+            text_rects(&output, label)
+                .iter()
+                .map(|rect| rect.center().y)
+                .fold(f32::INFINITY, f32::min)
+        };
+        let search = center("Search");
+        for label in ["Overview", "Library", "Timeline"] {
+            let y = center(label);
+            // Within the pixel each control snaps to.
+            assert!(
+                (y - search).abs() <= 1.5,
+                "{label} at {y}, search at {search}"
+            );
+        }
+    }
+
     #[test]
     fn title_bar_drag_uses_the_press_position_when_the_first_move_arrives_with_it() {
         for from_tab in [true, false] {
@@ -1147,8 +1294,10 @@ mod render_tests {
             dashboard.recorder = Some(status(true));
             let output = frame(&ctx, &mut dashboard, [1100.0, 1600.0]);
             let tab = text_rects(&output, "Library")[0].center();
-            let start = if from_tab { tab } else { pos2(tab.x, 65.0) };
-            let moved = pos2(tab.x + 30.0, 65.0);
+            // Empty bar space, between the nav and the actions, at the bar's middle.
+            let empty = pos2(text_rects(&output, "Timeline")[0].right() + 60.0, 24.0);
+            let start = if from_tab { tab } else { empty };
+            let moved = empty + vec2(30.0, 0.0);
             pointer_frame(&ctx, &mut dashboard, vec![egui::Event::PointerMoved(start)]);
             let press = pointer_frame(
                 &ctx,

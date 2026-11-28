@@ -284,13 +284,14 @@ pub(in crate::dashboard) fn status_pill(
 ) -> Response {
     let colors = Tokens::get(ui);
     let color = kind.color(colors);
-    // Recording is the normal state: a quiet dot, details on hover. Every other state needs
-    // attention and gets the labeled pill.
+    // Recording is the normal state: a dot and a quiet label, details on hover. Every other
+    // state needs attention and gets the labeled pill.
     let quiet = kind == StatusKind::Recording;
+    // Colored where it's drawn: quiet while recording, full strength in the pill.
     let label = ui.painter().layout_no_wrap(
         kind.label().into(),
         Tokens::medium(Tokens::SECONDARY),
-        colors.fg,
+        Color32::PLACEHOLDER,
     );
     let detail_text = detail.map(|detail| {
         ui.painter()
@@ -302,9 +303,8 @@ pub(in crate::dashboard) fn status_pill(
     let height = Tokens::SMALL_HEIGHT;
     let padding = 11.0;
     let dot = 8.0;
-    // The quiet dot sits right after whatever it follows.
     let width = if quiet {
-        dot + 4.0
+        (dot + Tokens::CONTROL_GAP + label.size().x).ceil()
     } else {
         (padding * 2.0 + dot + Tokens::CONTROL_GAP + label.size().x + detail_width).ceil()
     };
@@ -320,7 +320,7 @@ pub(in crate::dashboard) fn status_pill(
         );
     }
     let center = if quiet {
-        rect.center()
+        pos2(rect.left() + dot / 2.0, rect.center().y)
     } else {
         pos2(rect.left() + padding + dot / 2.0, rect.center().y)
     };
@@ -355,6 +355,14 @@ pub(in crate::dashboard) fn status_pill(
         None => kind.label().to_owned(),
     };
     if quiet {
+        ui.painter().galley(
+            pos2(
+                center.x + dot / 2.0 + Tokens::CONTROL_GAP,
+                super::text_top(ui, rect.center().y, label.size().y),
+            ),
+            label,
+            colors.fg_muted,
+        );
         response.widget_info(|| {
             WidgetInfo::labeled(
                 WidgetType::Label,
@@ -367,7 +375,7 @@ pub(in crate::dashboard) fn status_pill(
     let x = center.x + dot / 2.0 + Tokens::CONTROL_GAP;
     let next_x = x + label.size().x + Tokens::CONTROL_GAP;
     ui.painter().galley(
-        pos2(x, rect.center().y - label.size().y / 2.0),
+        pos2(x, super::text_top(ui, rect.center().y, label.size().y)),
         label,
         colors.fg,
     );
