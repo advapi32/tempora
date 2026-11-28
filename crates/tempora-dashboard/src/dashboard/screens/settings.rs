@@ -230,10 +230,9 @@ impl Dashboard {
             ui.spacing_mut().item_spacing = vec2(12.0, 12.0);
             for choice in ThemeChoice::ALL {
                 let previews = match choice {
-                    ThemeChoice::System => vec![
-                        ThemeChoice::Light.colors(false, &custom),
-                        ThemeChoice::Dark.colors(true, &custom),
-                    ],
+                    ThemeChoice::System => {
+                        vec![choice.colors(false, &custom), choice.colors(true, &custom)]
+                    }
                     choice => vec![choice.colors(true, &custom)],
                 };
                 let selected = self.prefs.appearance == choice;

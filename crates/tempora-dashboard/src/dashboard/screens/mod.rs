@@ -1078,6 +1078,9 @@ mod render_tests {
             for label in [
                 "Start at sign-in",
                 "Theme",
+                "Tidepool",
+                "Porcelain",
+                "Afterglow",
                 "Midnight",
                 "Custom",
                 "Week starts on",
@@ -1142,11 +1145,16 @@ mod render_tests {
         dashboard.prefs.choose_theme(&ctx, ThemeChoice::Custom);
         let output = pointer_frame(&ctx, &mut dashboard, vec![]);
         // The tile's preview sits above its name.
-        let mocha = text_rects(&output, "Mocha")[0].center_top() - vec2(0.0, 32.0);
-        pointer_click(&ctx, &mut dashboard, mocha, egui::PointerButton::Secondary);
+        let afterglow = text_rects(&output, "Afterglow")[0].center_top() - vec2(0.0, 32.0);
+        pointer_click(
+            &ctx,
+            &mut dashboard,
+            afterglow,
+            egui::PointerButton::Secondary,
+        );
         let output = pointer_frame(&ctx, &mut dashboard, vec![]);
         assert_eq!(dashboard.prefs.appearance, ThemeChoice::Custom);
-        assert!(has(&output, "#E8A66F"), "{:?}", texts(&output));
+        assert!(has(&output, "#FFAD88"), "{:?}", texts(&output));
 
         let reset = text_rects(&output, "Reset")[0].center();
         pointer_click(&ctx, &mut dashboard, reset, egui::PointerButton::Primary);
@@ -1155,7 +1163,12 @@ mod render_tests {
         // Right-clicking does nothing while another theme is chosen.
         dashboard.prefs.choose_theme(&ctx, ThemeChoice::Midnight);
         pointer_frame(&ctx, &mut dashboard, vec![]);
-        pointer_click(&ctx, &mut dashboard, mocha, egui::PointerButton::Secondary);
+        pointer_click(
+            &ctx,
+            &mut dashboard,
+            afterglow,
+            egui::PointerButton::Secondary,
+        );
         assert_eq!(dashboard.prefs.appearance, ThemeChoice::Midnight);
         assert_eq!(dashboard.prefs.custom_theme, Some(ThemeColors::DEFAULT));
     }
@@ -1229,9 +1242,10 @@ mod render_tests {
         dashboard.recorder = Some(status(true));
         dashboard.nav.section(Page::Overview);
         dashboard.nav.drill(Page::Settings);
+        dashboard.prefs.choose_theme(&ctx, ThemeChoice::Tidepool);
         dashboard.prefs.choose_theme(&ctx, ThemeChoice::Custom);
         let output = pointer_frame(&ctx, &mut dashboard, vec![]);
-        let field = text_rects(&output, "#0F0F11")[0].center();
+        let field = text_rects(&output, "#19272A")[0].center();
         pointer_click(&ctx, &mut dashboard, field, egui::PointerButton::Primary);
         assert!(matches!(dashboard.popup, Some(Popup::Color("Cards"))));
 

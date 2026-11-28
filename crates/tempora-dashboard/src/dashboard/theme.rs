@@ -160,8 +160,11 @@ const fn shadow(offset: [i8; 2], blur: u8, alpha: u8) -> egui::Shadow {
 pub(super) enum ThemeChoice {
     #[default]
     System,
-    Light,
     Dark,
+    Light,
+    Tidepool,
+    Porcelain,
+    Afterglow,
     Midnight,
     Mocha,
     Paper,
@@ -169,10 +172,13 @@ pub(super) enum ThemeChoice {
 }
 
 impl ThemeChoice {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 10] = [
         Self::System,
-        Self::Light,
         Self::Dark,
+        Self::Light,
+        Self::Tidepool,
+        Self::Porcelain,
+        Self::Afterglow,
         Self::Midnight,
         Self::Mocha,
         Self::Paper,
@@ -182,6 +188,9 @@ impl ThemeChoice {
     pub fn label(self) -> &'static str {
         match self {
             Self::System => "System",
+            Self::Tidepool => "Tidepool",
+            Self::Porcelain => "Porcelain",
+            Self::Afterglow => "Afterglow",
             Self::Light => "Light",
             Self::Dark => "Dark",
             Self::Midnight => "Midnight",
@@ -196,7 +205,11 @@ impl ThemeChoice {
     pub fn colors(self, dark: bool, custom: &ThemeColors) -> ThemeColors {
         match self {
             Self::System if dark => DARK_COLORS,
-            Self::System | Self::Light => LIGHT_COLORS,
+            Self::System => LIGHT_COLORS,
+            Self::Porcelain => PORCELAIN,
+            Self::Tidepool => TIDEPOOL,
+            Self::Afterglow => AFTERGLOW,
+            Self::Light => LIGHT_COLORS,
             Self::Dark => DARK_COLORS,
             Self::Midnight => MIDNIGHT,
             Self::Mocha => MOCHA,
@@ -270,6 +283,33 @@ const LIGHT_COLORS: ThemeColors = ThemeColors {
     accent: opaque(0x18181b),
 };
 
+const TIDEPOOL: ThemeColors = ThemeColors {
+    background: opaque(0x101b1d),
+    surface: opaque(0x19272a),
+    border: opaque(0x33464a),
+    text: opaque(0xedf5f2),
+    secondary_text: opaque(0xaabdb9),
+    accent: opaque(0x79ddc2),
+};
+
+const PORCELAIN: ThemeColors = ThemeColors {
+    background: opaque(0xf1f0ec),
+    surface: opaque(0xfdfcf9),
+    border: opaque(0xd8d8d2),
+    text: opaque(0x232631),
+    secondary_text: opaque(0x555b67),
+    accent: opaque(0x3d50c8),
+};
+
+const AFTERGLOW: ThemeColors = ThemeColors {
+    background: opaque(0x1d171d),
+    surface: opaque(0x2b222b),
+    border: opaque(0x493847),
+    text: opaque(0xfaeff3),
+    secondary_text: opaque(0xc4adbc),
+    accent: opaque(0xffad88),
+};
+
 /// Deep blue-slate with a periwinkle accent.
 const MIDNIGHT: ThemeColors = ThemeColors {
     background: opaque(0x0b1020),
@@ -335,7 +375,7 @@ pub(super) fn apply(ctx: &Context, choice: ThemeChoice, custom: &ThemeColors) {
         ThemeChoice::System => ThemePreference::System,
         ThemeChoice::Light => ThemePreference::Light,
         ThemeChoice::Dark => ThemePreference::Dark,
-        ThemeChoice::Midnight | ThemeChoice::Mocha | ThemeChoice::Paper | ThemeChoice::Custom => {
+        _ => {
             let (tokens, dark) = Tokens::from_colors(&choice.colors(true, custom));
             if dark {
                 palettes.dark = Arc::new(tokens);
@@ -773,6 +813,9 @@ mod tests {
     #[test]
     fn built_in_themes_keep_text_and_buttons_readable() {
         for (name, colors, dark) in [
+            ("Tidepool", TIDEPOOL, true),
+            ("Porcelain", PORCELAIN, false),
+            ("Afterglow", AFTERGLOW, true),
             ("Midnight", MIDNIGHT, true),
             ("Mocha", MOCHA, true),
             ("Paper", PAPER, false),
@@ -816,7 +859,7 @@ mod tests {
     }
 
     #[test]
-    fn applying_a_theme_swaps_the_palette_and_system_restores_the_built_ins() {
+    fn switching_to_system_follows_windows_with_the_default_palettes() {
         let ctx = Context::default();
         setup(&ctx);
         apply(&ctx, ThemeChoice::Midnight, &ThemeColors::DEFAULT);
@@ -842,13 +885,16 @@ mod tests {
         assert_eq!(Tokens::of(&ctx).primary, color(custom.accent));
 
         apply(&ctx, ThemeChoice::System, &custom);
-        frame(&ctx);
-        let expected = if ctx.theme() == egui::Theme::Dark {
-            DARK.bg
-        } else {
-            LIGHT.bg
-        };
-        assert_eq!(Tokens::of(&ctx).bg, expected);
+        for (mode, expected) in [(egui::Theme::Light, &LIGHT), (egui::Theme::Dark, &DARK)] {
+            let input = egui::RawInput {
+                system_theme: Some(mode),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |_| {}).textures_delta.clear();
+            assert_eq!(ctx.theme(), mode);
+            assert_eq!(Tokens::of(&ctx).primary, expected.primary);
+            assert_eq!(ctx.global_style().visuals.panel_fill, expected.bg);
+        }
     }
 
     #[test]
