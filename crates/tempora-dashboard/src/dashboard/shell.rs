@@ -18,7 +18,7 @@ use super::{APP_NAME, Dashboard, format};
 const START_TIMEOUT: Duration = Duration::from_secs(8);
 const START_POLL: Duration = Duration::from_millis(500);
 const FIRST_STATUS_SEEN: &str = "recorder-first-status-seen";
-const SEARCH_FIELD: &str = "global-search-field";
+pub(super) const SEARCH_FIELD: &str = "global-search-field";
 const SEARCH_RESULTS: usize = 8;
 
 pub(super) struct RecorderStartup {
@@ -157,8 +157,11 @@ impl Dashboard {
         // About as tall as Teams' title bar.
         const HEIGHT: f32 = 48.0;
         // The bar is the window's title bar: its empty parts move the window.
-        let (bar, caption) =
-            ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::click_and_drag());
+        // Clicks and drags only: empty bar space is no keyboard stop.
+        let (bar, caption) = ui.allocate_exact_size(
+            vec2(ui.available_width(), HEIGHT),
+            Sense::CLICK | Sense::DRAG,
+        );
         let page = self.nav.page().clone();
         let items = [
             ("Overview", icons::CHART_BAR, page == Page::Overview),
@@ -338,11 +341,11 @@ impl Dashboard {
         }
     }
 
+    /// Opens search, or with it already open puts the caret back in its field.
     pub(super) fn open_search(&mut self, ctx: &Context) {
-        if matches!(self.popup, Some(Popup::Search(_))) {
-            return;
+        if !matches!(self.popup, Some(Popup::Search(_))) {
+            self.popup = Some(Popup::Search(String::new()));
         }
-        self.popup = Some(Popup::Search(String::new()));
         ctx.memory_mut(|memory| memory.request_focus(egui::Id::new(SEARCH_FIELD)));
     }
 
@@ -751,11 +754,13 @@ fn window_controls(ui: &mut Ui) {
             }
         }
     };
+    let corner = if maximized { 0.0 } else { RESIZE_CORNER };
     let close = widgets::window_button(
         ui,
         WindowButton::Close,
         None,
-        edge(RESIZE_CORNER, RESIZE_EDGE),
+        edge(RESIZE_EDGE, RESIZE_EDGE),
+        corner,
     );
     if close.clicked() {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -768,14 +773,20 @@ fn window_controls(ui: &mut Ui) {
     // With the hook in place Windows tracks this button (for Snap Layouts) and handles its
     // click; egui still handles it from the keyboard.
     let native = super::caption::installed().then(super::caption::maximize_state);
-    let size = widgets::window_button(ui, kind, native, edge(RESIZE_EDGE, 0.0));
+    let size = widgets::window_button(ui, kind, native, edge(RESIZE_EDGE, 0.0), 0.0);
     if native.is_some() {
         super::caption::set_maximize_button(size.rect, ctx.pixels_per_point());
     }
     if size.clicked() {
         toggle_maximized(&ctx);
     }
-    let minimize = widgets::window_button(ui, WindowButton::Minimize, None, edge(RESIZE_EDGE, 0.0));
+    let minimize = widgets::window_button(
+        ui,
+        WindowButton::Minimize,
+        None,
+        edge(RESIZE_EDGE, 0.0),
+        0.0,
+    );
     if minimize.clicked() {
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
     }

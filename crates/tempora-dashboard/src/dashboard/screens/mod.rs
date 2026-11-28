@@ -1171,6 +1171,95 @@ mod render_tests {
         );
     }
 
+    /// A click on the open search field's shortcut keeps the caret in the field, and Ctrl+K
+    /// with search already open puts it back.
+    #[test]
+    fn clicking_the_open_search_field_keeps_typing_in_it() {
+        let ctx = Context::default();
+        let mut dashboard = Dashboard::for_test(&ctx);
+        dashboard.recorder = Some(status(true));
+        frame(&ctx, &mut dashboard, [1100.0, 1600.0]);
+        dashboard.open_search(&ctx);
+        let open = pointer_frame(&ctx, &mut dashboard, vec![]);
+        let field = egui::Id::new(crate::dashboard::shell::SEARCH_FIELD);
+        let badge = text_rects(&open, "Ctrl K")[0].center();
+        pointer_click(&ctx, &mut dashboard, badge, egui::PointerButton::Primary);
+        pointer_frame(&ctx, &mut dashboard, vec![]);
+        assert!(
+            ctx.memory(|memory| memory.has_focus(field)),
+            "the badge took the caret"
+        );
+        ctx.memory_mut(|memory| memory.surrender_focus(field));
+        dashboard.open_search(&ctx);
+        pointer_frame(&ctx, &mut dashboard, vec![]);
+        assert!(
+            ctx.memory(|memory| memory.has_focus(field)),
+            "Ctrl+K didn't refocus"
+        );
+    }
+
+    /// In a restored window, every point of the Close button outside the resize edges and
+    /// corner closes the window; none of it is left to drag.
+    #[test]
+    fn close_answers_right_up_to_the_resize_corner() {
+        let ctx = Context::default();
+        let mut dashboard = Dashboard::for_test(&ctx);
+        dashboard.recorder = Some(status(true));
+        frame(&ctx, &mut dashboard, [1100.0, 1600.0]);
+        // Beside the 12 pt corner, below the 5 pt top edge.
+        let at = pos2(1100.0 - 23.0, 8.0);
+        let event = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        pointer_frame(&ctx, &mut dashboard, vec![egui::Event::PointerMoved(at)]);
+        pointer_frame(&ctx, &mut dashboard, vec![event(true)]);
+        let release = pointer_frame(&ctx, &mut dashboard, vec![event(false)]);
+        let closed = release.viewport_output.values().any(|viewport| {
+            viewport
+                .commands
+                .iter()
+                .any(|command| matches!(command, egui::ViewportCommand::Close))
+        });
+        assert!(closed, "a click at {at:?} didn't close the window");
+    }
+
+    /// The title bar's extra hit areas (beside the resize corner on Close, the frame around
+    /// the open search text) take clicks only: the keyboard stops on each control once.
+    #[test]
+    fn title_bar_controls_are_one_keyboard_stop_each() {
+        let ctx = Context::default();
+        let mut dashboard = Dashboard::for_test(&ctx);
+        dashboard.recorder = Some(status(true));
+        frame(&ctx, &mut dashboard, [1100.0, 1600.0]);
+        dashboard.open_search(&ctx);
+        let open = pointer_frame(&ctx, &mut dashboard, vec![]);
+        let search = text_rects(&open, "Search")[0];
+        pointer_frame(&ctx, &mut dashboard, vec![]);
+        ctx.viewport(|viewport| {
+            let stops: Vec<_> = viewport
+                .prev_pass
+                .widgets
+                .layers()
+                .flat_map(|(_, widgets)| widgets.iter())
+                .filter(|widget| widget.sense.is_focusable())
+                .map(|widget| widget.rect)
+                .collect();
+            let caption = stops
+                .iter()
+                .filter(|rect| rect.top() < 48.0 && rect.left() >= 1100.0 - 3.0 * 46.0)
+                .count();
+            assert_eq!(caption, 3, "one stop per caption button: {stops:?}");
+            let in_search = stops
+                .iter()
+                .filter(|rect| rect.top() < 48.0 && rect.intersects(search))
+                .count();
+            assert_eq!(in_search, 1, "one stop in the search field: {stops:?}");
+        });
+    }
+
     /// The nav's tabs share the title bar's center line with the search field, so its track
     /// fits inside the bar instead of hanging over its bottom edge.
     #[test]

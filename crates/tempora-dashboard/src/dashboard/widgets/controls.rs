@@ -391,14 +391,16 @@ const WINDOW_GLYPH: f32 = 10.0;
 /// A caption button of the custom title bar: a full-bleed block as tall as the space it is
 /// given, with a thin drawn glyph. Hovering fills it, red for close. `native` is the hover
 /// and pressed state when Windows tracks the pointer instead of egui (the maximize button).
-/// `inert` is the strip along its edges that the window's resize border owns: the button
-/// is drawn over it but neither hovers nor clicks there, and the response's rect leaves it
-/// out.
+/// `inert` is the strip along its edges that the window's resize border owns, and `corner`
+/// the square at its top-right that the resize corner owns: the button is drawn over both
+/// but neither hovers nor clicks there. Everywhere else it answers, so no part of it is left
+/// to drag the window.
 pub(in crate::dashboard) fn window_button(
     ui: &mut Ui,
     kind: WindowButton,
     native: Option<(bool, bool)>,
     inert: Margin,
+    corner: f32,
 ) -> Response {
     let colors = Tokens::get(ui);
     let label = match kind {
@@ -409,8 +411,19 @@ pub(in crate::dashboard) fn window_button(
     };
     let size = vec2(WINDOW_BUTTON_WIDTH, ui.available_height());
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    let response = ui.interact(rect - inert, ui.id().with(label), Sense::click());
+    let live = rect - inert;
+    let id = ui.id().with(label);
+    // Below the corner the button runs the full width it has; beside the corner, only up to
+    // it. Two areas answering as one button.
+    let below = live.with_min_y(live.top().max(rect.top() + corner));
+    let mut response = ui.interact(below, id, Sense::click());
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
+    if below.top() > live.top() {
+        let beside = Rect::from_min_max(live.left_top(), pos2(rect.right() - corner, below.top()));
+        // Clicks only: the button already has its keyboard stop.
+        let beside = ui.interact(beside, id.with("beside-corner"), Sense::CLICK);
+        response = response.union(beside);
+    }
     let close = kind == WindowButton::Close;
     let (hovered, pressed) = native.unwrap_or_else(|| {
         let pressed = response.is_pointer_button_down_on();
@@ -781,6 +794,13 @@ pub(in crate::dashboard) fn pill_search_field(
     let padding = 10.0;
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let rect = super::snap(ui, rect);
+    // The whole field takes clicks, its icon and shortcut too, and hands them to the text:
+    // a click beside the text would otherwise take the caret away. Registered before the
+    // text so the text stays on top for its own clicks.
+    let frame = ui
+        // Clicks only: the text is the field's keyboard stop.
+        .interact(rect, edit_id.with("frame"), Sense::CLICK)
+        .on_hover_cursor(egui::CursorIcon::Text);
     ui.painter().rect(
         rect,
         Tokens::CONTROL_RADIUS,
@@ -832,6 +852,10 @@ pub(in crate::dashboard) fn pill_search_field(
             .frame(egui::Frame::NONE)
             .desired_width(field.width()),
     );
+    // After the text, which gives up the caret on a click outside itself.
+    if frame.clicked() {
+        frame.ctx.memory_mut(|memory| memory.request_focus(edit_id));
+    }
     // Callers anchor the results to the whole pill.
     edit.rect = rect;
     edit
