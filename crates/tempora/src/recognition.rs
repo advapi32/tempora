@@ -38,6 +38,7 @@ pub struct Recognizer {
     packages: Box<dyn PackageNames>,
     installed: Installed,
     catalog: Catalog,
+    windows: Option<WindowsPrograms>,
     /// Keys of executables whose window has been seen covering a whole monitor.
     fullscreen_seen: HashSet<String>,
 }
@@ -70,9 +71,11 @@ impl Default for Recognizer {
             Box::new(NoVersions),
             Box::new(NoPackageNames),
         );
-        Self::with_sources(games, versions, packages)
+        let mut recognizer = Self::with_sources(games, versions, packages)
             .with_installed(installed)
-            .with_catalog(Catalog::embedded())
+            .with_catalog(Catalog::embedded());
+        recognizer.windows = windows_programs();
+        recognizer
     }
 }
 
@@ -89,6 +92,7 @@ impl Recognizer {
             packages,
             installed: Installed::new(Box::new(NoInstalledApps)),
             catalog: Catalog::empty(),
+            windows: None,
             fullscreen_seen: HashSet::new(),
         }
     }
@@ -155,6 +159,14 @@ impl Recognizer {
                 "spotify.exe" => Category::Media,
                 _ => Category::Other,
             };
+        }
+        if fallback.category == Category::Other
+            && self
+                .windows
+                .as_ref()
+                .is_some_and(|windows| windows.contains(path))
+        {
+            fallback.category = Category::Utilities;
         }
         if fallback.category == Category::Other
             && let Some(category) = self.catalog_category(path, file_name, version.as_ref())
@@ -229,6 +241,39 @@ impl Recognizer {
         };
         fingerprint(&file_lower, game.as_ref(), version.as_ref())
     }
+}
+
+struct WindowsPrograms {
+    directory: String,
+    is_protected: fn(&Path) -> bool,
+}
+
+impl WindowsPrograms {
+    fn contains(&self, path: &Path) -> bool {
+        let path_key = windows_path_key(path);
+        path_key
+            .strip_prefix(self.directory.as_str())
+            .is_some_and(|rest| rest.starts_with('\\'))
+            && (self.is_protected)(path)
+    }
+}
+
+fn windows_path_key(path: &Path) -> String {
+    let path = path.to_string_lossy().replace('/', "\\");
+    path.strip_prefix(r"\\?\").unwrap_or(&path).to_lowercase()
+}
+
+#[cfg(windows)]
+fn windows_programs() -> Option<WindowsPrograms> {
+    Some(WindowsPrograms {
+        directory: windows_path_key(&crate::win::windows_directory()?),
+        is_protected: crate::win::is_protected_system_file,
+    })
+}
+
+#[cfg(not(windows))]
+fn windows_programs() -> Option<WindowsPrograms> {
+    None
 }
 
 /// The title ID of a game match, when it is non-empty.
@@ -369,6 +414,28 @@ mod tests {
 
     use super::game_store::GameEntry;
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn only_protected_programs_in_the_windows_directory_are_utilities() {
+        let (mut recognizer, _) = with_fakes(&[], &[]);
+        recognizer.windows = Some(WindowsPrograms {
+            directory: windows_path_key(Path::new(r"D:\System")),
+            is_protected: |path| !path.ends_with("ThirdParty.exe"),
+        });
+        for (path, expected) in [
+            (r"d:\SYSTEM\System32\Program.exe", Category::Utilities),
+            (r"D:\System\ThirdParty.exe", Category::Other),
+            (r"D:\SystemExtra\Program.exe", Category::Other),
+            (r"C:\Windows\Program.exe", Category::Other),
+        ] {
+            let identity = recognizer
+                .identify_executable(Path::new(path), fallback())
+                .unwrap();
+            assert_eq!(identity.category, expected);
+            assert_eq!(identity.key, fallback().key);
+        }
+    }
 
     fn fallback() -> AppIdentity {
         AppIdentity {

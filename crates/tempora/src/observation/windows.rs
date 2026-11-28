@@ -50,10 +50,7 @@ impl WindowsObserver {
         let pid = win::current_process_id();
         let session = win::process_session(pid).ok_or_else(io::Error::last_os_error)?;
         let tracker_directory = std::env::current_exe()?.parent().map(path_key);
-        let windows_directory = std::env::var_os("SystemRoot")
-            .map(PathBuf::from)
-            .as_deref()
-            .map(path_key);
+        let windows_directory = win::windows_directory().as_deref().map(path_key);
         Ok(Self {
             origin: Instant::now(),
             pid,
