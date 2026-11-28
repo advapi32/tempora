@@ -92,7 +92,7 @@ Games come from Windows' own list of games, the one the Game Bar uses, so a titl
 
 Apps get their category from a catalog of about 16,000 apps published in [WinGet](https://github.com/microsoft/winget-pkgs). The catalog is built into Tempora, so looking an app up never goes online. An app is matched through the installed app whose folder contains it, through its Store package, or, for a portable app, through its file name and publisher. Stronger evidence, such as Windows' game list, always wins over the catalog. [`scripts/catalog`](scripts/catalog) explains how the catalog is built.
 
-Protected Windows programs are categorized as **Utilities**. Office Click-to-Run programs use the suite's **Productivity** category. You can set a different category for an individual app.
+Programs that come with Windows, such as Explorer or Task Manager, count as **Utilities**, and Microsoft Office apps take Office's category from the catalog. You can set a different category for an individual app.
 
 Anything recognized automatically can be corrected: your edits always win.
 
