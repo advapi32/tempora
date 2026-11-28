@@ -4,7 +4,7 @@ use eframe::egui::{
 };
 use egui_phosphor::regular as icons;
 
-use super::{Tokens, focus_ring, glyph};
+use super::{Tokens, focus_ring, glyph, text_top};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(in crate::dashboard) enum ButtonKind {
@@ -308,7 +308,7 @@ fn control(ui: &mut Ui, label: &str, spec: Control) -> Response {
     }
     if let Some(text) = text {
         painter.galley(
-            pos2(x, rect.center().y - text.size().y / 2.0),
+            pos2(x, text_top(ui, rect.center().y, text.size().y)),
             text,
             foreground,
         );
@@ -364,10 +364,10 @@ pub(in crate::dashboard) fn settings_button(ui: &mut Ui, active: bool) -> Respon
         ui,
         "Settings",
         Control {
-            kind: ButtonKind::Icon,
-            icon: Some(icons::SLIDERS_HORIZONTAL),
+            kind: ButtonKind::GhostIcon,
+            icon: Some(icons::SLIDERS),
             height: Tokens::SMALL_HEIGHT,
-            radius: (Tokens::SMALL_HEIGHT / 2.0) as u8,
+            radius: Tokens::CONTROL_RADIUS,
             selected: Some(active),
             ..Control::default()
         },
@@ -382,55 +382,61 @@ pub(in crate::dashboard) enum WindowButton {
     Close,
 }
 
-/// Caption button size: as tall as the other title bar controls.
-pub(in crate::dashboard) const WINDOW_BUTTON: Vec2 = vec2(40.0, Tokens::SMALL_HEIGHT);
-/// Space between caption buttons.
-pub(in crate::dashboard) const WINDOW_BUTTON_GAP: f32 = 4.0;
+/// Width of one caption button. The buttons sit side by side, flush with the window's
+/// top-right corner, and take the title bar's full height.
+pub(in crate::dashboard) const WINDOW_BUTTON_WIDTH: f32 = 46.0;
+/// Size of the caption glyphs, in points.
+const WINDOW_GLYPH: f32 = 10.0;
 
-/// A caption button of the custom title bar, styled like the bar's other icon buttons:
-/// a Phosphor icon, a rounded hover background, red for close. `native` is the hover and
-/// pressed state when Windows tracks the pointer instead of egui (the maximize button).
+/// A caption button of the custom title bar: a full-bleed block as tall as the space it is
+/// given, with a thin drawn glyph. Hovering fills it, red for close. `native` is the hover
+/// and pressed state when Windows tracks the pointer instead of egui (the maximize button).
+/// `inert` is the strip along its edges that the window's resize border owns: the button
+/// is drawn over it but neither hovers nor clicks there, and the response's rect leaves it
+/// out.
 pub(in crate::dashboard) fn window_button(
     ui: &mut Ui,
     kind: WindowButton,
     native: Option<(bool, bool)>,
+    inert: Margin,
 ) -> Response {
     let colors = Tokens::get(ui);
-    let (label, icon) = match kind {
-        WindowButton::Minimize => ("Minimize", icons::MINUS),
-        WindowButton::Maximize => ("Maximize", icons::SQUARE),
-        WindowButton::Restore => ("Restore", icons::COPY),
-        WindowButton::Close => ("Close", icons::X),
+    let label = match kind {
+        WindowButton::Minimize => "Minimize",
+        WindowButton::Maximize => "Maximize",
+        WindowButton::Restore => "Restore",
+        WindowButton::Close => "Close",
     };
-    let (rect, response) = ui.allocate_exact_size(WINDOW_BUTTON, Sense::click());
+    let size = vec2(WINDOW_BUTTON_WIDTH, ui.available_height());
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let response = ui.interact(rect - inert, ui.id().with(label), Sense::click());
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
     let close = kind == WindowButton::Close;
     let (hovered, pressed) = native.unwrap_or_else(|| {
         let pressed = response.is_pointer_button_down_on();
         (response.hovered() || pressed, pressed)
     });
-    let radius = (WINDOW_BUTTON.y / 2.0) as u8;
     if hovered {
         let fill = match (close, pressed) {
             (true, false) => Tokens::DANGER,
             (true, true) => Tokens::DANGER_HOVER,
-            (false, _) => colors.hover,
+            (false, false) => colors.hover,
+            (false, true) => colors.group_hover,
         };
-        ui.painter().rect_filled(rect, radius, fill);
+        ui.painter().rect_filled(rect, 0, fill);
     }
+    let focused = ui.input(|input| input.viewport().focused.unwrap_or(true));
     let color = match (hovered, close) {
         (true, true) => Color32::WHITE,
         (true, false) => colors.fg,
-        (false, _) => colors.fg_muted,
+        (false, _) if focused => colors.fg_muted,
+        // A window in the background quiets its controls.
+        (false, _) => colors.fg_subtle,
     };
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        icon,
-        Tokens::icon(Tokens::ICON_SIZE),
-        color,
-    );
-    focus_ring(ui, &response, radius);
+    paint_window_glyph(ui, rect.center(), kind, color);
+    if response.has_focus() {
+        super::paint_focus_ring(ui, rect, 0);
+    }
     if native.is_some() {
         response
     } else {
@@ -438,22 +444,75 @@ pub(in crate::dashboard) fn window_button(
     }
 }
 
-/// Width of the top bar's search pill, typing or not.
-pub(in crate::dashboard) const SEARCH_WIDTH: f32 = 200.0;
+/// Draws a caption glyph with hairlines one physical pixel wide, snapped to the pixel grid
+/// so they stay crisp at any display scale.
+fn paint_window_glyph(ui: &Ui, center: egui::Pos2, kind: WindowButton, color: Color32) {
+    let painter = ui.painter();
+    let pixels_per_point = ui.ctx().pixels_per_point();
+    let pixel = 1.0 / pixels_per_point;
+    let stroke = Stroke::new(pixel, color);
+    let size = (WINDOW_GLYPH * pixels_per_point).round() * pixel;
+    // The box the glyph fits in, with its edges on pixel centers.
+    let min = pos2(
+        painter.round_to_pixel_center(center.x - size / 2.0),
+        painter.round_to_pixel_center(center.y - size / 2.0),
+    );
+    let glyph = Rect::from_min_size(min, vec2(size, size));
+    match kind {
+        WindowButton::Minimize => {
+            let y = painter.round_to_pixel_center(center.y);
+            painter.hline(glyph.x_range(), y, stroke);
+        }
+        WindowButton::Maximize => {
+            painter.rect_stroke(glyph, 1.5, stroke, StrokeKind::Middle);
+        }
+        WindowButton::Restore => {
+            // A window in front of another: the front one at the bottom left, and the top
+            // and right edges of the one behind it.
+            let offset = (2.0 * pixels_per_point).round() * pixel;
+            let front = Rect::from_min_max(
+                pos2(glyph.left(), glyph.top() + offset),
+                pos2(glyph.right() - offset, glyph.bottom()),
+            );
+            painter.rect_stroke(front, 1.5, stroke, StrokeKind::Middle);
+            painter.add(egui::Shape::line(
+                vec![
+                    pos2(glyph.left() + offset, front.top()),
+                    pos2(glyph.left() + offset, glyph.top()),
+                    pos2(glyph.right(), glyph.top()),
+                    pos2(glyph.right(), front.bottom() - offset),
+                ],
+                stroke,
+            ));
+        }
+        WindowButton::Close => {
+            painter.line_segment([glyph.left_top(), glyph.right_bottom()], stroke);
+            painter.line_segment([glyph.right_top(), glyph.left_bottom()], stroke);
+        }
+    }
+}
+
+/// Width of the top bar's search control, typing or not. Wider than its contents need, so
+/// the closed control and the open field are the same size.
+pub(in crate::dashboard) const SEARCH_WIDTH: f32 = 148.0;
+
+/// The key that opens search, shown on the search control.
+const SEARCH_SHORTCUT: &str = "Ctrl K";
 
 pub(in crate::dashboard) fn search_pill(ui: &mut Ui) -> Response {
+    // Quiet in the bar like the nav: no frame until hovered.
     control(
         ui,
         "Search",
         Control {
-            kind: ButtonKind::Secondary,
+            kind: ButtonKind::Ghost,
             icon: Some(icons::MAGNIFYING_GLASS),
             height: Tokens::SMALL_HEIGHT,
             padding: 10.0,
-            radius: (Tokens::SMALL_HEIGHT / 2.0) as u8,
-            shortcut: Some("Ctrl K"),
-            text_color: Some(Tokens::get(ui).fg_subtle),
-            // Reads as a field rather than a button.
+            radius: Tokens::CONTROL_RADIUS,
+            shortcut: Some(SEARCH_SHORTCUT),
+            text_color: Some(Tokens::get(ui).fg_muted),
+            // Typing opens a field of the same width, so nothing beside it moves.
             min_width: SEARCH_WIDTH,
             align_left: true,
             ..Control::default()
@@ -461,58 +520,93 @@ pub(in crate::dashboard) fn search_pill(ui: &mut Ui) -> Response {
     )
 }
 
+/// The main navigation: tabs as tall as the bar they sit in, the current one underlined
+/// along the bar's bottom edge. The response covers all the tabs, and `inner` is the tab
+/// clicked.
 pub(in crate::dashboard) fn nav(
     ui: &mut Ui,
     items: &[(&str, &'static str, bool)],
-) -> Option<usize> {
-    let colors = Tokens::get(ui);
-    let radius = (Tokens::SMALL_HEIGHT / 2.0) as u8;
-    group_frame(colors, 4, radius + 5)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                ui.spacing_mut().interact_size.y = Tokens::SMALL_HEIGHT;
-                let mut clicked = None;
-                for (index, &(label, icon, active)) in items.iter().enumerate() {
-                    let response = control(
-                        ui,
-                        label,
-                        Control {
-                            icon: Some(icon),
-                            height: Tokens::SMALL_HEIGHT,
-                            radius,
-                            selected: Some(active),
-                            selected_shadow: true,
-                            // Light mode lifts the selected tab with its shadow alone.
-                            outlined: active && ui.visuals().dark_mode,
-                            text_color: Some(if active { colors.fg } else { colors.fg_muted }),
-                            ..Control::default()
-                        },
-                    );
-                    if response.clicked() {
-                        clicked = Some(index);
-                    }
+    height: f32,
+) -> egui::InnerResponse<Option<usize>> {
+    let texts: Vec<_> = items
+        .iter()
+        .map(|(label, ..)| control_text(ui, label))
+        .collect();
+    let width: f32 = texts.iter().map(|text| nav_tab_width(text.size().x)).sum();
+    ui.allocate_ui_with_layout(
+        vec2(width, height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let mut clicked = None;
+            for (index, (&(label, icon, active), text)) in items.iter().zip(texts).enumerate() {
+                if nav_tab(ui, label, icon, active, text, height).clicked() {
+                    clicked = Some(index);
                 }
-                clicked
-            })
-            .inner
-        })
-        .inner
+            }
+            clicked
+        },
+    )
 }
 
-pub(in crate::dashboard) fn nav_width(ui: &Ui, items: &[(&str, &'static str, bool)]) -> f32 {
-    let content_width = items
-        .iter()
-        .map(|(label, _, _)| {
-            let text = ui.painter().layout_no_wrap(
-                (*label).into(),
-                Tokens::medium(Tokens::SECONDARY),
-                Color32::PLACEHOLDER,
-            );
-            text.size().x + Tokens::ICON_SIZE + Tokens::CONTROL_GAP + 2.0 * Tokens::CONTROL_PADDING
-        })
-        .sum::<f32>();
-    (content_width + 10.0 + 2.0 * items.len().saturating_sub(1) as f32).ceil()
+fn nav_tab_width(text_width: f32) -> f32 {
+    (Tokens::ICON_SIZE + Tokens::CONTROL_GAP + text_width + 2.0 * Tokens::CONTROL_PADDING).ceil()
+}
+
+/// Thickness of the line under the current tab.
+const NAV_UNDERLINE: f32 = 2.0;
+
+fn nav_tab(
+    ui: &mut Ui,
+    label: &str,
+    icon: &'static str,
+    active: bool,
+    text: std::sync::Arc<egui::Galley>,
+    height: f32,
+) -> Response {
+    let colors = Tokens::get(ui);
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(nav_tab_width(text.size().x), height), Sense::click());
+    response.widget_info(|| {
+        WidgetInfo::selected(WidgetType::SelectableLabel, ui.is_enabled(), active, label)
+    });
+    let hovered = response.hovered() || response.is_pointer_button_down_on();
+    let color = if active || hovered {
+        colors.fg
+    } else {
+        colors.fg_muted
+    };
+    let painter = ui.painter();
+    let contents = Tokens::ICON_SIZE + Tokens::CONTROL_GAP + text.size().x;
+    let x = rect.center().x - contents / 2.0;
+    painter.text(
+        pos2(x + Tokens::ICON_SIZE / 2.0, rect.center().y),
+        Align2::CENTER_CENTER,
+        icon,
+        Tokens::icon(Tokens::ICON_SIZE),
+        color,
+    );
+    painter.galley(
+        pos2(
+            x + Tokens::ICON_SIZE + Tokens::CONTROL_GAP,
+            text_top(ui, rect.center().y, text.size().y),
+        ),
+        text,
+        color,
+    );
+    let underline = Rect::from_min_max(
+        pos2(rect.left(), rect.bottom() - NAV_UNDERLINE),
+        rect.right_bottom(),
+    );
+    if active {
+        painter.rect_filled(underline, 0, colors.fg);
+    } else if hovered {
+        painter.rect_filled(underline, 0, colors.border);
+    }
+    if response.has_focus() {
+        super::paint_focus_ring(ui, rect.shrink2(vec2(2.0, 8.0)), Tokens::CONTROL_RADIUS);
+    }
+    response
 }
 
 pub(in crate::dashboard) fn segmented<T: Copy + PartialEq>(
@@ -672,8 +766,9 @@ pub(in crate::dashboard) fn switch(ui: &mut Ui, label: &str, value: &mut bool) -
     response
 }
 
-/// The top bar's search pill while typing. It draws exactly like `search_pill` (size, icon,
-/// placeholder and font), so opening search only adds a caret and a brighter border.
+/// The top bar's search field while typing. It takes `search_pill`'s place at its size, with
+/// the same icon, placeholder, font, colors and shortcut (until something is typed), and
+/// adds only a frame and a caret.
 pub(in crate::dashboard) fn pill_search_field(
     ui: &mut Ui,
     edit_id: egui::Id,
@@ -688,7 +783,7 @@ pub(in crate::dashboard) fn pill_search_field(
     let rect = super::snap(ui, rect);
     ui.painter().rect(
         rect,
-        (height / 2.0) as u8,
+        Tokens::CONTROL_RADIUS,
         colors.control,
         Stroke::new(1.0, colors.fg_subtle),
         StrokeKind::Inside,
@@ -701,17 +796,28 @@ pub(in crate::dashboard) fn pill_search_field(
         Align2::CENTER_CENTER,
         icons::MAGNIFYING_GLASS,
         Tokens::icon(Tokens::ICON_SIZE),
-        colors.fg_subtle,
+        colors.fg_muted,
     );
     let font = Tokens::medium(Tokens::SECONDARY);
     let line = ui.fonts_mut(|fonts| fonts.row_height(&font));
     let left = rect.left() + padding + icon_width(Some(icons::MAGNIFYING_GLASS));
-    let field = Rect::from_min_max(
-        pos2(left, rect.center().y - line / 2.0),
-        pos2(rect.right() - padding, rect.center().y + line / 2.0),
-    );
-    let mut edit = ui.put(
-        field,
+    let mut right = rect.right() - padding;
+    // The shortcut stays where it was until typing needs the room.
+    if text.is_empty() {
+        let key = InlineKey::new(ui, SEARCH_SHORTCUT);
+        let key_rect = Rect::from_min_size(
+            pos2(right - key.size.x, rect.center().y - key.size.y / 2.0),
+            key.size,
+        );
+        key.paint(ui, key_rect);
+        right = key_rect.left() - Tokens::CONTROL_GAP;
+    }
+    // Placed like the closed control's text, so nothing shifts when search opens.
+    let top = text_top(ui, rect.center().y, line);
+    let field = Rect::from_min_max(pos2(left, top), pos2(right, top + line));
+    // A child of its own: `put` would move the parent's cursor to the text's edge rather
+    // than the field's, and a control laid out after it would slide under the icon.
+    let mut edit = ui.new_child(egui::UiBuilder::new().max_rect(field)).add(
         TextEdit::singleline(text)
             .id(edit_id)
             .font(font.clone())
@@ -720,7 +826,7 @@ pub(in crate::dashboard) fn pill_search_field(
             .hint_text(
                 egui::RichText::new(hint)
                     .font(font.clone())
-                    .color(colors.fg_subtle),
+                    .color(colors.fg_muted),
             )
             .margin(Margin::ZERO)
             .frame(egui::Frame::NONE)

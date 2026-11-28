@@ -32,6 +32,15 @@ pub(in crate::dashboard) use overlays::*;
 pub(in crate::dashboard) use popup::*;
 pub(in crate::dashboard) use table::*;
 
+/// Top of a line of text `height` tall centered on `center_y`, rounded up to a whole pixel.
+/// Rounding to the nearest pixel drops text half a pixel low about as often as not, and a
+/// line already reads low, its lowercase sitting below the capitals' middle. Rounding up
+/// also lines text up with an icon beside it.
+pub(in crate::dashboard) fn text_top(ui: &Ui, center_y: f32, height: f32) -> f32 {
+    let pixels_per_point = ui.ctx().pixels_per_point();
+    ((center_y - height / 2.0) * pixels_per_point).floor() / pixels_per_point
+}
+
 pub(super) fn focus_ring(ui: &Ui, response: &Response, radius: u8) {
     if response.has_focus() {
         paint_focus_ring(ui, response.rect, radius);

@@ -138,7 +138,7 @@ impl Samples {
             ("Library", icons::SQUARES_FOUR, self.nav == 1),
             ("Timeline", icons::ROWS, self.nav == 2),
         ];
-        if let Some(index) = widgets::nav(ui, &items) {
+        if let Some(index) = widgets::nav(ui, &items, 48.0).inner {
             self.nav = index;
         }
         ui.horizontal_wrapped(|ui| {

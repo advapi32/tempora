@@ -154,7 +154,8 @@ impl Dashboard {
     }
 
     fn top_bar(&mut self, ui: &mut Ui, onboarding: bool) {
-        const HEIGHT: f32 = 70.0;
+        // About as tall as Teams' title bar.
+        const HEIGHT: f32 = 48.0;
         // The bar is the window's title bar: its empty parts move the window.
         let (bar, caption) =
             ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::click_and_drag());
@@ -168,87 +169,60 @@ impl Dashboard {
             ),
             ("Timeline", icons::ROWS, matches!(page, Page::Day(_))),
         ];
-        let dock_width = widgets::nav_width(ui, &items);
         let narrow = bar.width() - f32::from(Tokens::PAGE_PADDING) * 2.0 < Tokens::WIDE_CONTENT;
         let side_padding = if narrow { 12.0 } else { 24.0 };
-        let bounds = bar.shrink2(vec2(side_padding, 14.0));
+        let bounds = bar.shrink2(vec2(side_padding, 6.0));
+        // The caption buttons sit flush in the window's top-right corner, as tall as the bar.
         let controls = Rect::from_min_max(
-            pos2(bounds.right() - WINDOW_CONTROLS_WIDTH, bounds.top()),
-            bounds.max,
+            pos2(bar.right() - WINDOW_CONTROLS_WIDTH, bar.top()),
+            bar.right_bottom(),
         );
-        // The nav stays centered on the window unless the actions to its right need the room;
-        // their width is measured on the previous frame.
-        let actions_id = ui.id().with("main-actions-width");
-        let actions_width = ui
-            .data(|data| data.get_temp::<f32>(actions_id))
-            .unwrap_or(0.0);
         let gap = Tokens::CONTROL_GAP;
-        let center_x = bar
-            .center()
-            .x
-            .min(controls.left() - 2.0 * gap - actions_width - dock_width / 2.0)
-            .max(bounds.left() + dock_width / 2.0);
-        let dock = Rect::from_center_size(
-            pos2(center_x, bar.center().y),
-            vec2(dock_width, bounds.height()),
-        );
-        let left = Rect::from_min_max(bounds.min, pos2(dock.left() - gap, bounds.bottom()));
+        let brand_right = ui
+            .scope_builder(
+                UiBuilder::new()
+                    .id_salt("brand")
+                    .max_rect(bounds)
+                    .layout(Layout::left_to_right(Align::Center)),
+                |ui| {
+                    if brand(ui, onboarding).clicked() {
+                        self.nav.section(Page::Overview);
+                    }
+                    ui.min_rect().right()
+                },
+            )
+            .inner;
+        // The nav follows the app's name, its tabs as tall as the bar so the current one's
+        // underline rests on the bar's bottom edge. The tabs are controls, never bar space:
+        // pressing one never moves the window.
+        let nav_area = ui
+            .scope_builder(
+                UiBuilder::new()
+                    .id_salt("main-nav")
+                    .max_rect(Rect::from_min_max(
+                        pos2(brand_right + 20.0, bar.top()),
+                        pos2(controls.left(), bar.bottom()),
+                    ))
+                    .layout(Layout::left_to_right(Align::Center)),
+                |ui| {
+                    let nav = ui
+                        .add_enabled_ui(!onboarding, |ui| widgets::nav(ui, &items, HEIGHT))
+                        .inner;
+                    if let Some(index) = nav.inner {
+                        let page = match index {
+                            0 => Page::Overview,
+                            1 => Page::Library,
+                            _ => self.timeline_page(),
+                        };
+                        self.nav.section(page);
+                    }
+                    nav.response.rect
+                },
+            )
+            .inner;
         let right = Rect::from_min_max(
-            pos2(dock.right() + gap, bounds.top()),
-            pos2(controls.left() - gap, bounds.bottom()),
-        );
-        ui.scope_builder(
-            UiBuilder::new()
-                .id_salt("brand")
-                .max_rect(left)
-                .layout(Layout::left_to_right(Align::Center)),
-            |ui| {
-                if brand(ui, onboarding).clicked() {
-                    self.nav.section(Page::Overview);
-                }
-                // The recorder's state sits with the app's name: a quiet dot while
-                // recording, a labeled pill when something needs attention.
-                ui.spacing_mut().item_spacing.x = 4.0;
-                let kind = self.status_kind();
-                let detail = self
-                    .today_focus
-                    .filter(|(date, _)| {
-                        *date == Local::now().date_naive() && kind == StatusKind::Recording
-                    })
-                    .map(|(_, total)| format!("· {} today", format::duration(total)))
-                    .or_else(|| {
-                        let last = self.extras()?.bounds?.1;
-                        (kind == StatusKind::Unreachable).then(|| {
-                            let today = format::local_date(last, self.zone)
-                                == Some(Local::now().date_naive());
-                            let pattern = if today { "%H:%M" } else { "%b %-d, %H:%M" };
-                            format!("· data to {}", format::local(last, self.zone, pattern))
-                        })
-                    });
-                if kind != StatusKind::Recording {
-                    ui.add_space(6.0);
-                }
-                widgets::status_pill(ui, kind, detail.as_deref());
-            },
-        );
-        ui.scope_builder(
-            UiBuilder::new()
-                .id_salt("main-nav")
-                .max_rect(dock)
-                .layout(Layout::left_to_right(Align::Center)),
-            |ui| {
-                let selected = ui
-                    .add_enabled_ui(!onboarding, |ui| widgets::nav(ui, &items))
-                    .inner;
-                if let Some(index) = selected {
-                    let page = match index {
-                        0 => Page::Overview,
-                        1 => Page::Library,
-                        _ => self.timeline_page(),
-                    };
-                    self.nav.section(page);
-                }
-            },
+            pos2(nav_area.right() + gap, bounds.top()),
+            pos2(controls.left() - 12.0, bounds.bottom()),
         );
         ui.scope_builder(
             UiBuilder::new()
@@ -265,7 +239,7 @@ impl Dashboard {
                 if settings.clicked() {
                     self.nav.section(Page::Settings);
                 }
-                // Searching types into the pill itself; the results open below it.
+                // Searching types into the search control itself; the results open below it.
                 if let Some(Popup::Search(query)) = &mut self.popup {
                     let field = widgets::pill_search_field(
                         ui,
@@ -281,8 +255,26 @@ impl Dashboard {
                         self.open_search(ui.ctx());
                     }
                 }
-                let used = right.right() - ui.min_rect().left();
-                ui.data_mut(|data| data.insert_temp(actions_id, used));
+                // The recorder's state leads the actions: a dot and a quiet label while
+                // recording, a labeled pill when something needs attention.
+                ui.add_space(4.0);
+                let kind = self.status_kind();
+                let detail = self
+                    .today_focus
+                    .filter(|(date, _)| {
+                        *date == Local::now().date_naive() && kind == StatusKind::Recording
+                    })
+                    .map(|(_, total)| format!("· {} today", format::duration(total)))
+                    .or_else(|| {
+                        let last = self.extras()?.bounds?.1;
+                        (kind == StatusKind::Unreachable).then(|| {
+                            let today = format::local_date(last, self.zone)
+                                == Some(Local::now().date_naive());
+                            let pattern = if today { "%H:%M" } else { "%b %-d, %H:%M" };
+                            format!("· data to {}", format::local(last, self.zone, pattern))
+                        })
+                    });
+                widgets::status_pill(ui, kind, detail.as_deref());
             },
         );
         ui.scope_builder(
@@ -310,6 +302,7 @@ impl Dashboard {
         });
         if let Some(press) = press {
             let on_bar = caption.interact_rect.contains(press)
+                && !nav_area.contains(press)
                 && ctx.layer_id_at(press) == Some(caption.layer_id)
                 && ctx.viewport(|viewport| {
                     !viewport
@@ -341,11 +334,11 @@ impl Dashboard {
         if super::caption::installed() {
             let open =
                 self.popup.is_some() || self.dialog.is_some() || egui::Popup::is_any_open(ctx);
-            publish_caption(ctx, &caption, !open);
+            publish_caption(ctx, &caption, nav_area, !open);
         }
     }
 
-    fn open_search(&mut self, ctx: &Context) {
+    pub(super) fn open_search(&mut self, ctx: &Context) {
         if matches!(self.popup, Some(Popup::Search(_))) {
             return;
         }
@@ -730,9 +723,10 @@ fn parse_date(query: &str, today: NaiveDate) -> Option<NaiveDate> {
     (date <= today).then_some(date)
 }
 
-/// The three caption buttons, side by side.
-const WINDOW_CONTROLS_WIDTH: f32 =
-    3.0 * widgets::WINDOW_BUTTON.x + 3.0 * widgets::WINDOW_BUTTON_GAP + 9.0;
+/// The divider that sets the app's own controls apart from the window's, and its gap.
+const WINDOW_DIVIDER: f32 = 1.0 + 4.0;
+/// The three caption buttons side by side, with the divider before them.
+const WINDOW_CONTROLS_WIDTH: f32 = 3.0 * widgets::WINDOW_BUTTON_WIDTH + WINDOW_DIVIDER;
 /// How far in from the window edge a press resizes the window (the window has no frame).
 pub(super) const RESIZE_EDGE: f32 = 5.0;
 /// Corners take a larger target so diagonal resizing is easy to hit.
@@ -742,8 +736,28 @@ fn window_controls(ui: &mut Ui) {
     use widgets::WindowButton;
     let ctx = ui.ctx().clone();
     let maximized = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
-    ui.spacing_mut().item_spacing.x = widgets::WINDOW_BUTTON_GAP;
-    if widgets::window_button(ui, WindowButton::Close, None).clicked() {
+    ui.spacing_mut().item_spacing.x = 0.0;
+    // A restored window resizes from its top edge and top-right corner, which the buttons
+    // reach into; a press there must resize rather than close. Maximized, nothing resizes
+    // and the corner itself closes the window.
+    let edge = |top: f32, right: f32| {
+        if maximized {
+            egui::Margin::ZERO
+        } else {
+            egui::Margin {
+                top: top as i8,
+                right: right as i8,
+                ..egui::Margin::ZERO
+            }
+        }
+    };
+    let close = widgets::window_button(
+        ui,
+        WindowButton::Close,
+        None,
+        edge(RESIZE_CORNER, RESIZE_EDGE),
+    );
+    if close.clicked() {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
     let kind = if maximized {
@@ -754,21 +768,21 @@ fn window_controls(ui: &mut Ui) {
     // With the hook in place Windows tracks this button (for Snap Layouts) and handles its
     // click; egui still handles it from the keyboard.
     let native = super::caption::installed().then(super::caption::maximize_state);
-    let size = widgets::window_button(ui, kind, native);
+    let size = widgets::window_button(ui, kind, native, edge(RESIZE_EDGE, 0.0));
     if native.is_some() {
         super::caption::set_maximize_button(size.rect, ctx.pixels_per_point());
     }
     if size.clicked() {
         toggle_maximized(&ctx);
     }
-    if widgets::window_button(ui, WindowButton::Minimize, None).clicked() {
+    let minimize = widgets::window_button(ui, WindowButton::Minimize, None, edge(RESIZE_EDGE, 0.0));
+    if minimize.clicked() {
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
     }
-    // Separates the window's buttons from the app's own.
-    ui.add_space(8.0);
+    ui.add_space(WINDOW_DIVIDER - 1.0);
     let (rect, _) = ui.allocate_exact_size(vec2(1.0, 20.0), Sense::hover());
     ui.painter().vline(
-        rect.center().x,
+        ui.painter().round_to_pixel_center(rect.center().x),
         rect.y_range(),
         egui::Stroke::new(1.0, Tokens::get(ui).border),
     );
@@ -779,9 +793,9 @@ fn toggle_maximized(ctx: &Context) {
     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
 }
 
-/// Tells the window hook where the title bar's empty space is: the bar minus its controls,
-/// anything drawn over it, and the resize edges.
-fn publish_caption(ctx: &Context, caption: &egui::Response, claim: bool) {
+/// Tells the window hook where the title bar's empty space is: the bar minus its controls
+/// (the nav's tabs as one), anything drawn over it, and the resize edges.
+fn publish_caption(ctx: &Context, caption: &egui::Response, nav_area: Rect, claim: bool) {
     let pixels_per_point = ctx.pixels_per_point();
     if !claim {
         super::caption::set_caption(egui::Rect::NOTHING, &[], pixels_per_point);
@@ -789,7 +803,7 @@ fn publish_caption(ctx: &Context, caption: &egui::Response, claim: bool) {
     }
     let maximized = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
     let mut area = caption.interact_rect;
-    let mut holes = Vec::new();
+    let mut holes = vec![nav_area];
     if !maximized {
         // The edges and top corners resize the window; see `resize_edges`.
         area.min.y += RESIZE_EDGE;
@@ -873,8 +887,9 @@ fn brand(ui: &mut Ui, onboarding: bool) -> egui::Response {
         Tokens::semibold(Tokens::SECTION),
         colors.fg,
     );
+    const MARK: f32 = 22.0;
     let (rect, response) = ui.allocate_exact_size(
-        vec2(30.0 + 10.0 + text.size().x, 30.0),
+        vec2(MARK + 10.0 + text.size().x, MARK),
         if onboarding {
             Sense::hover()
         } else {
@@ -892,10 +907,13 @@ fn brand(ui: &mut Ui, onboarding: bool) -> egui::Response {
             "Tempora home",
         )
     });
-    let mark = Rect::from_min_size(rect.min, vec2(30.0, 30.0));
+    let mark = Rect::from_min_size(rect.min, vec2(MARK, MARK));
     lanes_mark(ui.painter(), mark);
     ui.painter().galley(
-        pos2(mark.right() + 10.0, rect.center().y - text.size().y / 2.0),
+        pos2(
+            mark.right() + 10.0,
+            widgets::text_top(ui, rect.center().y, text.size().y),
+        ),
         text,
         colors.fg,
     );

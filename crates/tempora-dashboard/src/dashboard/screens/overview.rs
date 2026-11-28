@@ -325,8 +325,14 @@ impl Dashboard {
             self.nav.view.overview_table = table;
             // A hovered chip previews its filter in the chart.
             let previewed = self.category_chips(ui, vm);
+            // Both views take the chart's height, so switching between them moves nothing.
             let opened = if table {
-                day_table(ui, vm, &self.report_range_label())
+                day_table(
+                    ui,
+                    vm,
+                    &self.report_range_label(),
+                    widgets::stacked_bars_height(plot),
+                )
             } else {
                 day_chart(ui, vm, previewed.or(self.nav.view.category), plot)
             };
@@ -632,8 +638,19 @@ fn day_chart(ui: &mut Ui, vm: &OverviewVm, only: Option<Category>, plot: f32) ->
     widgets::stacked_bars(ui, &bars, week, plot).map(|index| vm.days[index].date)
 }
 
-/// The chart's text equivalent: focused time per day and category.
-fn day_table(ui: &mut Ui, vm: &OverviewVm, range_label: &str) -> Option<NaiveDate> {
+/// The chart's text equivalent: focused time per day and category. Takes exactly `height`,
+/// the chart's, and scrolls when its rows need more.
+fn day_table(ui: &mut Ui, vm: &OverviewVm, range_label: &str, height: f32) -> Option<NaiveDate> {
+    ui.allocate_ui(vec2(ui.available_width(), height), |ui| {
+        ui.set_min_height(height);
+        // The caption belongs to the table, so it sits close above it.
+        ui.spacing_mut().item_spacing.y = 4.0;
+        day_table_contents(ui, vm, range_label)
+    })
+    .inner
+}
+
+fn day_table_contents(ui: &mut Ui, vm: &OverviewVm, range_label: &str) -> Option<NaiveDate> {
     let colors = Tokens::get(ui);
     let categories: Vec<Category> = vm.chips.iter().map(|(category, _)| *category).collect();
     let width = ui.available_width();
@@ -655,7 +672,7 @@ fn day_table(ui: &mut Ui, vm: &OverviewVm, range_label: &str) -> Option<NaiveDat
     // With many categories the columns outgrow a narrow window; the table then scrolls
     // sideways instead of clipping the rightmost values and the total.
     let area = egui::ScrollArea::both()
-        .max_height(340.0)
+        .max_height(ui.available_height())
         .id_salt("day-table");
     widgets::scroll(ui, area, |ui| {
         // Rows abut; the card's 16 px item gap would sit under each row.
