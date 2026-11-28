@@ -5,9 +5,9 @@ use std::ptr;
 
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, FILETIME};
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_ROUTINE_FLAGS, RRF_RT_REG_DWORD,
-    RRF_RT_REG_MULTI_SZ, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
-    RegQueryInfoKeyW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_ROUTINE_FLAGS, REG_SAM_FLAGS,
+    RRF_RT_REG_DWORD, RRF_RT_REG_MULTI_SZ, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW, RegGetValueW,
+    RegOpenKeyExW, RegQueryInfoKeyW,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -26,15 +26,19 @@ impl Key {
     }
 
     pub(super) fn open_in(hive: Hive, subkey: &str) -> Option<Self> {
+        Self::open_in_view(hive, subkey, 0)
+    }
+
+    pub(super) fn open_in_view(hive: Hive, subkey: &str, view: REG_SAM_FLAGS) -> Option<Self> {
         let root = match hive {
             Hive::CurrentUser => HKEY_CURRENT_USER,
             Hive::LocalMachine => HKEY_LOCAL_MACHINE,
         };
-        open_under(root, subkey)
+        open_under(root, subkey, view)
     }
 
     pub(super) fn subkey(&self, name: &str) -> Option<Self> {
-        open_under(self.0, name)
+        open_under(self.0, name, 0)
     }
 
     /// The names of this key's direct subkeys. Stops at the first error.
@@ -171,13 +175,13 @@ impl Drop for Key {
     }
 }
 
-fn open_under(parent: HKEY, subkey: &str) -> Option<Key> {
+fn open_under(parent: HKEY, subkey: &str, view: REG_SAM_FLAGS) -> Option<Key> {
     let subkey = wide(subkey);
     let mut key = ptr::null_mut();
     // SAFETY: `parent` is a predefined root or a key this module opened and still holds,
     // `subkey` is a NUL-terminated UTF-16 string that outlives the call, and `key` is a valid
     // out pointer.
-    let status = unsafe { RegOpenKeyExW(parent, subkey.as_ptr(), 0, KEY_READ, &mut key) };
+    let status = unsafe { RegOpenKeyExW(parent, subkey.as_ptr(), 0, KEY_READ | view, &mut key) };
     (status == ERROR_SUCCESS && !key.is_null()).then_some(Key(key))
 }
 

@@ -18,6 +18,9 @@ const MAGIC: &[u8; 4] = b"TCAT";
 const VERSION: u8 = 1;
 const HEADER: usize = 12;
 
+/// The canonical WinGet label for Click-to-Run Office suites.
+pub const OFFICE_PACKAGE_ID: &str = "Microsoft.Office";
+
 /// Category codes in the data file.
 const CODES: [Category; 9] = [
     Category::Games,
@@ -139,11 +142,21 @@ impl Catalog {
         self.get(&family_key(family))
     }
 
+    /// Looks up a manifest ID when local installation evidence identifies the package.
+    pub(super) fn package_id(&self, id: &str) -> Option<Category> {
+        self.get(&package_id_key(id))
+    }
+
     /// The category of a portable app, from its executable's file name. The publisher, from the
     /// version resource, must agree, since a file name alone is ambiguous.
     pub fn executable(&self, file_name: &str, publisher: &str) -> Option<Category> {
         self.get(&executable_key(file_name, publisher)?)
     }
+}
+
+/// The catalog key for a manifest ID used by an installation-specific recognizer.
+pub fn package_id_key(id: &str) -> String {
+    format!("i:{}", id.to_ascii_lowercase())
 }
 
 /// What the WinGet manifests say about one package, as `scripts/catalog/extract.py` collects it.
@@ -440,6 +453,10 @@ mod tests {
     #[test]
     fn the_embedded_catalog_knows_common_apps() {
         let catalog = Catalog::embedded();
+        assert_eq!(
+            catalog.package_id(OFFICE_PACKAGE_ID),
+            Some(Category::Productivity)
+        );
         assert!(catalog.len() > 10_000, "{} entries", catalog.len());
         assert_eq!(
             catalog.installed("7-Zip", Some("7-Zip 24.09 (x64)"), Some("Igor Pavlov")),

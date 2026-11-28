@@ -1,7 +1,10 @@
 pub mod catalog;
 mod game_store;
 mod installed;
+#[cfg(windows)]
+mod msi;
 mod names;
+mod office;
 mod package_names;
 mod products;
 #[cfg(windows)]
@@ -36,6 +39,9 @@ pub struct Recognizer {
     packages: Box<dyn PackageNames>,
     installed: Installed,
     catalog: Catalog,
+    windows: Option<WindowsPrograms>,
+    click_to_run: fn(&Path) -> bool,
+    local_app_data: Option<String>,
     /// Keys of executables whose window has been seen covering a whole monitor.
     fullscreen_seen: HashSet<String>,
 }
@@ -55,7 +61,7 @@ impl Default for Recognizer {
             Box::new(ShellPackageNames),
         );
         #[cfg(windows)]
-        let installed: Box<dyn InstalledApps> = Box::new(installed::RegistryInstalled);
+        let installed: Box<dyn InstalledApps> = Box::new(installed::RegistryInstalled::default());
         #[cfg(not(windows))]
         let installed: Box<dyn InstalledApps> = Box::new(NoInstalledApps);
         #[cfg(not(windows))]
@@ -68,9 +74,22 @@ impl Default for Recognizer {
             Box::new(NoVersions),
             Box::new(NoPackageNames),
         );
-        Self::with_sources(games, versions, packages)
+        let mut recognizer = Self::with_sources(games, versions, packages)
             .with_installed(installed)
-            .with_catalog(Catalog::embedded())
+            .with_catalog(Catalog::embedded());
+        recognizer.windows = windows_programs();
+        recognizer.click_to_run = office::contains;
+        #[cfg(windows)]
+        {
+            recognizer.local_app_data = std::env::var_os("LOCALAPPDATA")
+                .filter(|directory| !directory.is_empty())
+                .map(|directory| {
+                    windows_path_key(Path::new(&directory))
+                        .trim_end_matches('\\')
+                        .to_owned()
+                });
+        }
+        recognizer
     }
 }
 
@@ -87,6 +106,9 @@ impl Recognizer {
             packages,
             installed: Installed::new(Box::new(NoInstalledApps)),
             catalog: Catalog::empty(),
+            windows: None,
+            click_to_run: |_| false,
+            local_app_data: None,
             fullscreen_seen: HashSet::new(),
         }
     }
@@ -118,6 +140,13 @@ impl Recognizer {
         path: &Path,
         mut fallback: AppIdentity,
     ) -> Option<AppIdentity> {
+        if self
+            .local_app_data
+            .as_deref()
+            .is_some_and(|directory| is_pending_electron_update(path, directory))
+        {
+            return None;
+        }
         if let Some(product) = products::for_executable(&path.to_string_lossy()) {
             return Some(product);
         }
@@ -153,6 +182,20 @@ impl Recognizer {
                 "spotify.exe" => Category::Media,
                 _ => Category::Other,
             };
+        }
+        if fallback.category == Category::Other
+            && self
+                .windows
+                .as_ref()
+                .is_some_and(|windows| windows.contains(path))
+        {
+            fallback.category = Category::Utilities;
+        }
+        if fallback.category == Category::Other
+            && (self.click_to_run)(path)
+            && let Some(category) = self.catalog.package_id(catalog::OFFICE_PACKAGE_ID)
+        {
+            fallback.category = category;
         }
         if fallback.category == Category::Other
             && let Some(category) = self.catalog_category(path, file_name, version.as_ref())
@@ -227,6 +270,58 @@ impl Recognizer {
         };
         fingerprint(&file_lower, game.as_ref(), version.as_ref())
     }
+}
+
+struct WindowsPrograms {
+    directory: String,
+    is_protected: fn(&Path) -> bool,
+}
+
+impl WindowsPrograms {
+    fn contains(&self, path: &Path) -> bool {
+        let path_key = windows_path_key(path);
+        path_key
+            .strip_prefix(self.directory.as_str())
+            .is_some_and(|rest| rest.starts_with('\\'))
+            && (self.is_protected)(path)
+    }
+}
+
+fn windows_path_key(path: &Path) -> String {
+    let path = path.to_string_lossy().replace('/', "\\");
+    path.strip_prefix(r"\\?\").unwrap_or(&path).to_lowercase()
+}
+
+/// Executables directly in electron-updater's pending cache beneath the user's LocalAppData.
+fn is_pending_electron_update(path: &Path, local_app_data: &str) -> bool {
+    let path = windows_path_key(path);
+    let Some(relative) = path
+        .strip_prefix(local_app_data)
+        .and_then(|rest| rest.strip_prefix('\\'))
+    else {
+        return false;
+    };
+    let Some((cache, file)) = relative.split_once(r"\pending\") else {
+        return false;
+    };
+    cache
+        .strip_suffix("-updater")
+        .is_some_and(|app| !app.is_empty() && !app.contains('\\'))
+        && file.ends_with(".exe")
+        && !file.contains('\\')
+}
+
+#[cfg(windows)]
+fn windows_programs() -> Option<WindowsPrograms> {
+    Some(WindowsPrograms {
+        directory: windows_path_key(&crate::win::windows_directory()?),
+        is_protected: crate::win::is_protected_system_file,
+    })
+}
+
+#[cfg(not(windows))]
+fn windows_programs() -> Option<WindowsPrograms> {
+    None
 }
 
 /// The title ID of a game match, when it is non-empty.
@@ -367,6 +462,87 @@ mod tests {
 
     use super::game_store::GameEntry;
     use super::*;
+
+    #[test]
+    fn pending_update_payloads_are_filtered_by_their_staging_directory() {
+        let (mut recognizer, _) = with_fakes(&[], &[]);
+        recognizer.local_app_data = Some(windows_path_key(Path::new(r"D:\Profile\Local")));
+        for (path, filtered) in [
+            (
+                r"d:\PROFILE\Local\Example-updater\Pending\artifact-1.2.EXE",
+                true,
+            ),
+            (r"D:\Profile\Local\Another-updater\pending\update.exe", true),
+            (r"D:\Profile\Local\Programs\Example\setup.exe", false),
+            (
+                r"D:\Profile\Local\Example-updater\pending\extra\program.exe",
+                false,
+            ),
+            (r"D:\Profile\Local\Example\pending\program.exe", false),
+            (
+                r"D:\Profile\LocalBackup\Example-updater\pending\setup.exe",
+                false,
+            ),
+            (r"D:\Downloads\Example-updater\pending\setup.exe", false),
+        ] {
+            assert_eq!(
+                recognizer
+                    .identify_executable(Path::new(path), fallback())
+                    .is_none(),
+                filtered,
+                "{path}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_protected_programs_in_the_windows_directory_are_utilities() {
+        let (mut recognizer, _) = with_fakes(&[], &[]);
+        recognizer.windows = Some(WindowsPrograms {
+            directory: windows_path_key(Path::new(r"D:\System")),
+            is_protected: |path| !path.ends_with("ThirdParty.exe"),
+        });
+        for (path, expected) in [
+            (r"d:\SYSTEM\System32\Program.exe", Category::Utilities),
+            (r"D:\System\ThirdParty.exe", Category::Other),
+            (r"D:\SystemExtra\Program.exe", Category::Other),
+            (r"C:\Windows\Program.exe", Category::Other),
+        ] {
+            let identity = recognizer
+                .identify_executable(Path::new(path), fallback())
+                .unwrap();
+            assert_eq!(identity.category, expected);
+            assert_eq!(identity.key, fallback().key);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn click_to_run_programs_use_the_office_catalog_label() {
+        let (recognizer, _) = with_fakes(&[], &[]);
+        let mut recognizer = recognizer.with_catalog(catalog::build(&[(
+            &catalog::package_id_key(catalog::OFFICE_PACKAGE_ID),
+            Category::Productivity,
+        )]));
+        recognizer.click_to_run = |path| {
+            office::matches_installation(&windows_path_key(path), r"D:\Office", "OfficeRetail")
+        };
+        for (path, expected) in [
+            (
+                r"d:\office\Root\Office16\Program.exe",
+                Category::Productivity,
+            ),
+            (r"D:\Office\root\Office160\Program.exe", Category::Other),
+            (r"D:\OfficeCopy\root\Office16\Program.exe", Category::Other),
+        ] {
+            let identity = recognizer
+                .identify_executable(Path::new(path), fallback())
+                .unwrap();
+            assert_eq!(identity.category, expected);
+            assert_eq!(identity.key, fallback().key);
+        }
+    }
 
     fn fallback() -> AppIdentity {
         AppIdentity {

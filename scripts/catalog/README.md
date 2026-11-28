@@ -10,6 +10,7 @@ The catalog stores no names or paths. It maps hashes of match keys to a category
 | Display name + publisher | the Uninstall entry's `DisplayName` and `Publisher` |
 | Package family | Store apps |
 | Executable name + publisher | portable apps, confirmed by the exe's `CompanyName` |
+| WinGet package ID | Click-to-Run Office, confirmed by the local installer configuration and executable path |
 
 At runtime the recorder finds the Uninstall entry whose folder contains an executable and looks that entry up. The format, the keys and the text normalization are defined once, in `crates/tempora/src/recognition/catalog.rs`. The catalog is built by an example in that crate, so the build makes its keys with the same code the recorder looks them up with.
 
@@ -47,3 +48,5 @@ Work in `winget-catalog/` at the repository root; it is ignored by Git. Run ever
 5. Run `cargo test -p tempora catalog`; it checks the embedded catalog against a few well-known apps.
 
 Packages added to WinGet after the last labelling have no label and are left out until the next relabelling.
+
+Store apps are rarely in WinGet, so few get a category from the catalog. [#7](https://github.com/advapi32/tempora/issues/7) collects the options for categorizing them.

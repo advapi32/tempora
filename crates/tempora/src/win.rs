@@ -9,10 +9,10 @@ use std::{
     io,
     mem::size_of,
     os::windows::{
-        ffi::OsStringExt,
+        ffi::{OsStrExt, OsStringExt},
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
     ptr::null_mut,
 };
 use windows_sys::Win32::{
@@ -25,6 +25,7 @@ use windows_sys::Win32::{
     },
     Storage::Packaging::Appx::{GetApplicationUserModelId, GetPackageFamilyName},
     System::{
+        ApplicationInstallationAndServicing::SfcIsFileProtected,
         Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
             TH32CS_SNAPPROCESS,
@@ -33,7 +34,7 @@ use windows_sys::Win32::{
             ProcessIdToSessionId, WTS_SESSIONSTATE_UNLOCK, WTSActive, WTSFreeMemory, WTSINFOEXW,
             WTSQuerySessionInformationW, WTSSessionInfoEx,
         },
-        SystemInformation::GetTickCount64,
+        SystemInformation::{GetSystemWindowsDirectoryW, GetTickCount64},
         Threading::{
             GetCurrentProcessId, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
             QueryFullProcessImageNameW,
@@ -50,6 +51,33 @@ use windows_sys::Win32::{
         },
     },
 };
+
+/// The shared Windows installation directory as reported by the OS.
+pub(crate) fn windows_directory() -> Option<PathBuf> {
+    let mut buffer = vec![0u16; 260];
+    loop {
+        // SAFETY: the buffer has the indicated number of writable UTF-16 units.
+        let length = unsafe { GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) }
+            as usize;
+        if length == 0 {
+            return None;
+        }
+        if length < buffer.len() {
+            return Some(OsString::from_wide(&buffer[..length]).into());
+        }
+        buffer.resize(length + 1, 0);
+    }
+}
+
+/// Whether Windows Resource Protection protects an existing local file.
+pub(crate) fn is_protected_system_file(path: &Path) -> bool {
+    if !crate::local_fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+        return false;
+    }
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: the reserved handle is null and the path is NUL-terminated.
+    unsafe { SfcIsFileProtected(null_mut(), path.as_ptr()) != 0 }
+}
 
 /// A top-level or child window. Windows validates the handle on every call, so a window that
 /// closed in the meantime makes the queries fail rather than misbehave.

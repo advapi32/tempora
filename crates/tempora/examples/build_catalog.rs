@@ -15,7 +15,7 @@ use std::fs;
 
 use serde_json::Value;
 use tempora::model::Category;
-use tempora::recognition::catalog::{Package, encode};
+use tempora::recognition::catalog::{OFFICE_PACKAGE_ID, Package, encode, package_id_key};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -43,12 +43,21 @@ fn main() -> Result<(), Box<dyn Error>> {
     for line in fs::read_to_string(packages_path)?.lines() {
         let record: Value = serde_json::from_str(line)?;
         packages += 1;
-        let Some(category) = record["id"].as_str().and_then(|id| labels.get(id)) else {
+        let Some(id) = record["id"].as_str() else {
+            continue;
+        };
+        let Some(&category) = labels.get(id) else {
             continue;
         };
         labelled += 1;
         for key in package(&record).keys() {
-            by_key.entry(key).or_default().insert(*category);
+            by_key.entry(key).or_default().insert(category);
+        }
+        if id == OFFICE_PACKAGE_ID {
+            by_key
+                .entry(package_id_key(id))
+                .or_default()
+                .insert(category);
         }
     }
 

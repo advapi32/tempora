@@ -4,6 +4,8 @@
 //! uninstaller it points at. The entry whose folder is the deepest ancestor of an executable
 //! owns it. Folders that hold many unrelated apps, such as `Program Files`, never count.
 
+#[cfg(any(windows, test))]
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -85,13 +87,105 @@ pub fn folders(
         display_icon.and_then(icon_file).and_then(parent),
         uninstall_string.and_then(command_file).and_then(parent),
     ];
-    for folder in candidates.into_iter().flatten() {
-        let folder = folder.replace('/', "\\").to_lowercase();
-        let folder = folder.trim_end_matches('\\').to_owned();
-        if is_specific(&folder) && !folders.contains(&folder) {
+    for folder in candidates.into_iter().flatten().filter_map(specific_folder) {
+        if !folders.contains(&folder) {
             folders.push(folder);
         }
     }
+    folders
+}
+
+fn specific_folder(folder: String) -> Option<String> {
+    let folder = folder.replace('/', "\\").to_lowercase();
+    let folder = folder.trim_end_matches('\\');
+    is_specific(folder).then(|| folder.to_owned())
+}
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+pub(super) struct MsiComponentPaths {
+    pub files: HashMap<String, Vec<String>>,
+    pub complete: bool,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Eq, Hash, PartialEq)]
+struct MsiRegistration {
+    product: String,
+    last_write: Option<u64>,
+}
+
+/// Remembers the outcome of a complete component walk for each folderless registration.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct MsiFolderCache {
+    folders: HashMap<MsiRegistration, Vec<String>>,
+}
+
+#[cfg(any(windows, test))]
+impl MsiFolderCache {
+    fn recover(
+        &mut self,
+        pending: Vec<(InstalledApp, Option<u64>)>,
+        component_paths: impl FnOnce(&HashSet<String>) -> MsiComponentPaths,
+    ) -> Vec<InstalledApp> {
+        let pending: Vec<_> = pending
+            .into_iter()
+            .map(|(app, last_write)| {
+                let registration = MsiRegistration {
+                    product: app.entry.to_ascii_uppercase(),
+                    last_write,
+                };
+                (registration, app)
+            })
+            .collect();
+        let registrations: HashSet<_> = pending
+            .iter()
+            .map(|(registration, _)| registration)
+            .collect();
+        self.folders
+            .retain(|registration, _| registrations.contains(registration));
+        let untried: HashSet<_> = registrations
+            .into_iter()
+            .filter(|registration| !self.folders.contains_key(*registration))
+            .map(|registration| registration.product.clone())
+            .collect();
+        let paths = if untried.is_empty() {
+            MsiComponentPaths::default()
+        } else {
+            component_paths(&untried)
+        };
+        let mut recovered = Vec::new();
+        for (registration, mut app) in pending {
+            if let Some(folders) = self.folders.get(&registration) {
+                app.folders.clone_from(folders);
+            } else {
+                let files = paths
+                    .files
+                    .get(&registration.product)
+                    .map_or(&[][..], Vec::as_slice);
+                app.folders = component_folders(files);
+                if paths.complete {
+                    self.folders.insert(registration, app.folders.clone());
+                }
+            }
+            if !app.folders.is_empty() {
+                recovered.push(app);
+            }
+        }
+        recovered
+    }
+}
+
+#[cfg(any(windows, test))]
+fn component_folders(files: &[String]) -> Vec<String> {
+    let mut folders: Vec<_> = files
+        .iter()
+        .filter(|file| file.to_ascii_lowercase().ends_with(".exe"))
+        .filter_map(|file| parent(file.clone()).and_then(specific_folder))
+        .collect();
+    folders.sort_unstable();
+    folders.dedup();
     folders
 }
 
@@ -134,7 +228,7 @@ fn is_specific(folder: &str) -> bool {
         return false;
     }
     let parts: Vec<&str> = folder[3..].split('\\').collect();
-    if parts.iter().any(|part| part.is_empty()) {
+    if parts.iter().any(|part| matches!(*part, "" | "." | "..")) {
         return false;
     }
     const SHARED: [&str; 14] = [
@@ -162,8 +256,11 @@ pub use registry_source::RegistryInstalled;
 
 #[cfg(windows)]
 mod registry_source {
+    use std::cell::RefCell;
+
+    use super::super::msi;
     use super::super::registry::{Hive, Key};
-    use super::{InstalledApp, InstalledApps, folders};
+    use super::{InstalledApp, InstalledApps, MsiFolderCache, folders};
 
     const UNINSTALL: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
     const UNINSTALL_32: &str = r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall";
@@ -174,7 +271,11 @@ mod registry_source {
     ];
 
     /// Reads the machine's and the current user's Uninstall entries.
-    pub struct RegistryInstalled;
+    #[derive(Default)]
+    pub struct RegistryInstalled {
+        machine_msi: RefCell<MsiFolderCache>,
+        user_msi: RefCell<MsiFolderCache>,
+    }
 
     impl InstalledApps for RegistryInstalled {
         fn stamp(&self) -> Option<u64> {
@@ -195,6 +296,8 @@ mod registry_source {
 
         fn read(&self) -> Vec<InstalledApp> {
             let mut apps = Vec::new();
+            let mut machine_msi = Vec::new();
+            let mut user_msi = Vec::new();
             for (hive, path) in ROOTS {
                 let Some(root) = Key::open_in(hive, path) else {
                     continue;
@@ -212,17 +315,33 @@ mod registry_source {
                         entry.string("DisplayIcon").as_deref(),
                         entry.string("UninstallString").as_deref(),
                     );
-                    if folders.is_empty() {
-                        continue;
-                    }
-                    apps.push(InstalledApp {
+                    let app = InstalledApp {
                         entry: name,
                         display_name: entry.string("DisplayName"),
                         publisher: entry.string("Publisher"),
                         folders,
-                    });
+                    };
+                    if !app.folders.is_empty() {
+                        apps.push(app);
+                    } else if entry.dword("WindowsInstaller") == Some(1) {
+                        let registration = (app, entry.last_write());
+                        match hive {
+                            Hive::LocalMachine => machine_msi.push(registration),
+                            Hive::CurrentUser => user_msi.push(registration),
+                        }
+                    }
                 }
             }
+            apps.extend(
+                self.machine_msi
+                    .borrow_mut()
+                    .recover(machine_msi, |products| {
+                        msi::component_paths(msi::MACHINE, products)
+                    }),
+            );
+            apps.extend(self.user_msi.borrow_mut().recover(user_msi, |products| {
+                msi::component_paths(msi::CURRENT_USER, products)
+            }));
             apps
         }
     }
@@ -279,6 +398,152 @@ mod tests {
                 "{location:?} {icon:?} {uninstall:?}"
             );
         }
+    }
+
+    #[test]
+    fn msi_folders_follow_the_same_owner_rules_as_uninstall_paths() {
+        let recovered = MsiFolderCache::default().recover(
+            vec![(app("msi", &[]), Some(1)), (app("missing", &[]), Some(1))],
+            |products| {
+                assert!(products.contains("MSI"));
+                MsiComponentPaths {
+                    complete: true,
+                    files: HashMap::from([(
+                        "MSI".into(),
+                        [
+                            r"D:\Apps\Toolkit\Editor.exe",
+                            r"d:\apps\toolkit\Viewer.EXE",
+                            r"D:\Apps\Toolkit\Shared\library.dll",
+                            r"C:\Program Files\Shared.exe",
+                            r"21:\Registry\Value.exe",
+                            r"\\server\share\remote.exe",
+                        ]
+                        .map(String::from)
+                        .to_vec(),
+                    )]),
+                }
+            },
+        );
+        assert_eq!(recovered, [app("msi", &[r"d:\apps\toolkit"])]);
+        let mut installed = Installed::new(Box::new(Fake {
+            apps: [
+                recovered,
+                vec![app("regular", &[r"d:\apps\toolkit\extras"])],
+            ]
+            .concat(),
+            stamp: Rc::new(Cell::new(1)),
+            reads: Rc::new(Cell::new(0)),
+        }));
+        assert_eq!(
+            installed
+                .owner(Path::new(r"D:\Apps\Toolkit\Editor.exe"))
+                .unwrap()
+                .entry,
+            "msi"
+        );
+        assert_eq!(
+            installed
+                .owner(Path::new(r"D:\Apps\Toolkit\Extras\Editor.exe"))
+                .unwrap()
+                .entry,
+            "regular"
+        );
+        installed.apps.push(app("shared", &[r"d:\apps\toolkit"]));
+        assert!(
+            installed
+                .owner(Path::new(r"D:\Apps\Toolkit\Editor.exe"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn msi_folder_cache_reuses_matches_and_misses_across_rereads() {
+        let mut cache = MsiFolderCache::default();
+        let entries = || vec![(app("first", &[]), Some(1)), (app("missing", &[]), Some(1))];
+        let recovered = cache.recover(entries(), |products| {
+            assert_eq!(products, &HashSet::from(["FIRST".into(), "MISSING".into()]));
+            MsiComponentPaths {
+                complete: true,
+                files: HashMap::from([("FIRST".into(), vec![r"D:\Tools\First\first.exe".into()])]),
+            }
+        });
+        assert_eq!(recovered, [app("first", &[r"d:\tools\first"])]);
+        assert_eq!(
+            cache.recover(entries(), |_| panic!(
+                "unchanged MSI registrations must reuse the cache"
+            )),
+            recovered
+        );
+
+        let recovered = cache.recover(
+            [entries(), vec![(app("second", &[]), Some(2))]].concat(),
+            |products| {
+                assert_eq!(products, &HashSet::from(["SECOND".into()]));
+                MsiComponentPaths {
+                    complete: true,
+                    files: HashMap::from([(
+                        "SECOND".into(),
+                        vec![r"D:\Tools\Second\second.exe".into()],
+                    )]),
+                }
+            },
+        );
+        assert_eq!(
+            recovered,
+            [
+                app("first", &[r"d:\tools\first"]),
+                app("second", &[r"d:\tools\second"])
+            ]
+        );
+    }
+
+    #[test]
+    fn msi_folder_cache_refreshes_changed_and_reinstalled_products() {
+        let mut cache = MsiFolderCache::default();
+        let entries = |last_write| vec![(app("tool", &[]), Some(last_write))];
+        let locate = |file: &str| {
+            let file = file.to_owned();
+            move |products: &HashSet<String>| {
+                assert_eq!(products, &HashSet::from(["TOOL".into()]));
+                MsiComponentPaths {
+                    complete: true,
+                    files: HashMap::from([("TOOL".into(), vec![file])]),
+                }
+            }
+        };
+        cache.recover(entries(1), locate(r"D:\Tools\Old\tool.exe"));
+        assert_eq!(
+            cache.recover(entries(2), locate(r"D:\Tools\Moved\tool.exe")),
+            [app("tool", &[r"d:\tools\moved"])]
+        );
+        assert!(
+            cache
+                .recover(Vec::new(), |_| panic!("a removal needs no MSI walk"))
+                .is_empty()
+        );
+        assert_eq!(
+            cache.recover(entries(2), locate(r"D:\Tools\Reinstalled\tool.exe")),
+            [app("tool", &[r"d:\tools\reinstalled"])]
+        );
+    }
+
+    #[test]
+    fn msi_folder_cache_retries_an_incomplete_walk_on_the_next_reread() {
+        let mut cache = MsiFolderCache::default();
+        let entries = || vec![(app("tool", &[]), Some(1))];
+        assert!(
+            cache
+                .recover(entries(), |_| MsiComponentPaths::default())
+                .is_empty()
+        );
+        let recovered = cache.recover(entries(), |products| {
+            assert_eq!(products, &HashSet::from(["TOOL".into()]));
+            MsiComponentPaths {
+                complete: true,
+                files: HashMap::from([("TOOL".into(), vec![r"D:\Tools\Tool\tool.exe".into()])]),
+            }
+        });
+        assert_eq!(recovered, [app("tool", &[r"d:\tools\tool"])]);
     }
 
     struct Fake {
