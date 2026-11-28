@@ -61,7 +61,7 @@ impl Default for Recognizer {
             Box::new(ShellPackageNames),
         );
         #[cfg(windows)]
-        let installed: Box<dyn InstalledApps> = Box::new(installed::RegistryInstalled);
+        let installed: Box<dyn InstalledApps> = Box::new(installed::RegistryInstalled::default());
         #[cfg(not(windows))]
         let installed: Box<dyn InstalledApps> = Box::new(NoInstalledApps);
         #[cfg(not(windows))]

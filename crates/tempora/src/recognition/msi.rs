@@ -1,14 +1,16 @@
 //! Queries Windows Installer registrations for installed component key paths.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ptr::null;
 
-use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
 use windows_sys::Win32::System::ApplicationInstallationAndServicing::{
     INSTALLSTATE_LOCAL, INSTALLSTATE_MOREDATA, MSIINSTALLCONTEXT, MSIINSTALLCONTEXT_MACHINE,
     MSIINSTALLCONTEXT_USERMANAGED, MSIINSTALLCONTEXT_USERUNMANAGED, MsiEnumClientsExW,
     MsiEnumComponentsExW, MsiGetComponentPathExW,
 };
+
+use super::installed::MsiComponentPaths;
 
 pub(super) const MACHINE: MSIINSTALLCONTEXT = MSIINSTALLCONTEXT_MACHINE;
 pub(super) const CURRENT_USER: MSIINSTALLCONTEXT =
@@ -19,8 +21,9 @@ pub(super) const CURRENT_USER: MSIINSTALLCONTEXT =
 pub(super) fn component_paths(
     context: MSIINSTALLCONTEXT,
     products: &HashSet<String>,
-) -> HashMap<String, Vec<String>> {
-    let mut paths = HashMap::<String, Vec<String>>::new();
+) -> MsiComponentPaths {
+    let mut paths = MsiComponentPaths::default();
+    let mut clients_complete = true;
     let mut component = [0u16; 39];
     for index in 0.. {
         // SAFETY: the component buffer has room for a 38-unit GUID and its NUL. All unused
@@ -37,6 +40,7 @@ pub(super) fn component_paths(
             )
         };
         if status != ERROR_SUCCESS {
+            paths.complete = status == ERROR_NO_MORE_ITEMS && clients_complete;
             break;
         }
         let mut product = [0u16; 39];
@@ -57,6 +61,7 @@ pub(super) fn component_paths(
                 )
             };
             if status != ERROR_SUCCESS {
+                clients_complete &= status == ERROR_NO_MORE_ITEMS;
                 break;
             }
             let Ok(code) = String::from_utf16(&product[..38]) else {
@@ -66,7 +71,7 @@ pub(super) fn component_paths(
             if products.contains(&code)
                 && let Some(path) = component_path(&product, &component, installed_context)
             {
-                paths.entry(code).or_default().push(path);
+                paths.files.entry(code).or_default().push(path);
             }
         }
     }
