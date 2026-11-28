@@ -41,6 +41,7 @@ pub struct Recognizer {
     catalog: Catalog,
     windows: Option<WindowsPrograms>,
     click_to_run: fn(&Path) -> bool,
+    local_app_data: Option<String>,
     /// Keys of executables whose window has been seen covering a whole monitor.
     fullscreen_seen: HashSet<String>,
 }
@@ -78,6 +79,16 @@ impl Default for Recognizer {
             .with_catalog(Catalog::embedded());
         recognizer.windows = windows_programs();
         recognizer.click_to_run = office::contains;
+        #[cfg(windows)]
+        {
+            recognizer.local_app_data = std::env::var_os("LOCALAPPDATA")
+                .filter(|directory| !directory.is_empty())
+                .map(|directory| {
+                    windows_path_key(Path::new(&directory))
+                        .trim_end_matches('\\')
+                        .to_owned()
+                });
+        }
         recognizer
     }
 }
@@ -97,6 +108,7 @@ impl Recognizer {
             catalog: Catalog::empty(),
             windows: None,
             click_to_run: |_| false,
+            local_app_data: None,
             fullscreen_seen: HashSet::new(),
         }
     }
@@ -128,6 +140,13 @@ impl Recognizer {
         path: &Path,
         mut fallback: AppIdentity,
     ) -> Option<AppIdentity> {
+        if self
+            .local_app_data
+            .as_deref()
+            .is_some_and(|directory| is_pending_electron_update(path, directory))
+        {
+            return None;
+        }
         if let Some(product) = products::for_executable(&path.to_string_lossy()) {
             return Some(product);
         }
@@ -271,6 +290,25 @@ impl WindowsPrograms {
 fn windows_path_key(path: &Path) -> String {
     let path = path.to_string_lossy().replace('/', "\\");
     path.strip_prefix(r"\\?\").unwrap_or(&path).to_lowercase()
+}
+
+/// Executables directly in electron-updater's pending cache beneath the user's LocalAppData.
+fn is_pending_electron_update(path: &Path, local_app_data: &str) -> bool {
+    let path = windows_path_key(path);
+    let Some(relative) = path
+        .strip_prefix(local_app_data)
+        .and_then(|rest| rest.strip_prefix('\\'))
+    else {
+        return false;
+    };
+    let Some((cache, file)) = relative.split_once(r"\pending\") else {
+        return false;
+    };
+    cache
+        .strip_suffix("-updater")
+        .is_some_and(|app| !app.is_empty() && !app.contains('\\'))
+        && file.ends_with(".exe")
+        && !file.contains('\\')
 }
 
 #[cfg(windows)]
@@ -424,6 +462,38 @@ mod tests {
 
     use super::game_store::GameEntry;
     use super::*;
+
+    #[test]
+    fn pending_update_payloads_are_filtered_by_their_staging_directory() {
+        let (mut recognizer, _) = with_fakes(&[], &[]);
+        recognizer.local_app_data = Some(windows_path_key(Path::new(r"D:\Profile\Local")));
+        for (path, filtered) in [
+            (
+                r"d:\PROFILE\Local\Example-updater\Pending\artifact-1.2.EXE",
+                true,
+            ),
+            (r"D:\Profile\Local\Another-updater\pending\update.exe", true),
+            (r"D:\Profile\Local\Programs\Example\setup.exe", false),
+            (
+                r"D:\Profile\Local\Example-updater\pending\extra\program.exe",
+                false,
+            ),
+            (r"D:\Profile\Local\Example\pending\program.exe", false),
+            (
+                r"D:\Profile\LocalBackup\Example-updater\pending\setup.exe",
+                false,
+            ),
+            (r"D:\Downloads\Example-updater\pending\setup.exe", false),
+        ] {
+            assert_eq!(
+                recognizer
+                    .identify_executable(Path::new(path), fallback())
+                    .is_none(),
+                filtered,
+                "{path}"
+            );
+        }
+    }
 
     #[cfg(windows)]
     #[test]
