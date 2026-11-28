@@ -23,6 +23,12 @@ const SECTIONS: [&str; 5] = [
     "Recorder",
 ];
 const IDLE_MINUTES: [u32; 5] = [2, 5, 10, 15, 30];
+/// The Theme row's description, and its description while Custom is chosen. Keep the two
+/// about as long, so the row doesn't change height when Custom is chosen.
+pub(super) const THEME_DETAIL: &str =
+    "System follows the Windows light or dark setting. Custom uses colors you set.";
+pub(super) const THEME_DETAIL_CUSTOM: &str =
+    "Right-click a theme, or press Shift+F10 on it, to copy its colors.";
 
 #[derive(Default)]
 pub(in crate::dashboard) struct SettingsState {
@@ -207,9 +213,9 @@ impl Dashboard {
     fn theme_settings(&mut self, ui: &mut Ui) {
         let editing = self.prefs.appearance == ThemeChoice::Custom;
         let detail = if editing {
-            "Right-click a theme, or press Shift+F10 on it, to copy its colors into Custom. Your colors are kept while another theme is chosen."
+            THEME_DETAIL_CUSTOM
         } else {
-            "System follows the Windows light or dark setting. Custom uses colors you set."
+            THEME_DETAIL
         };
         let reset = widgets::setting_row(ui, "Theme", detail, |ui| {
             editing

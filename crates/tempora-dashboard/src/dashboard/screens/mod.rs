@@ -1189,6 +1189,26 @@ mod render_tests {
     }
 
     #[test]
+    fn the_theme_description_keeps_its_height_when_custom_is_chosen() {
+        use super::settings::{THEME_DETAIL, THEME_DETAIL_CUSTOM};
+        use crate::dashboard::theme::ThemeChoice;
+        let ctx = Context::default();
+        let mut dashboard = Dashboard::for_test(&ctx);
+        dashboard.recorder = Some(status(true));
+        dashboard.nav.section(Page::Settings);
+        let size = [1100.0, 2600.0];
+        let height = |dashboard: &mut Dashboard, detail| {
+            let output = frame(&ctx, dashboard, size);
+            text_rects(&output, detail)[0].height()
+        };
+        let before = height(&mut dashboard, THEME_DETAIL);
+        dashboard.prefs.choose_theme(&ctx, ThemeChoice::Custom);
+        let custom = height(&mut dashboard, THEME_DETAIL_CUSTOM);
+        assert!(before < 20.0, "one line at the narrowest window: {before}");
+        assert_eq!(before, custom);
+    }
+
+    #[test]
     fn the_custom_tile_previews_the_colors_custom_starts_from() {
         use crate::dashboard::theme::ThemeChoice;
         let ctx = Context::default();
