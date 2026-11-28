@@ -48,3 +48,35 @@ Work in `winget-catalog/` at the repository root; it is ignored by Git. Run ever
 5. Run `cargo test -p tempora catalog`; it checks the embedded catalog against a few well-known apps.
 
 Packages added to WinGet after the last labelling have no label and are left out until the next relabelling.
+
+## Packaged apps beyond the community catalog
+
+Tempora already has the package family name from Windows and can look it up offline. The
+community WinGet catalog contributes only 320 package-family keys in this snapshot.
+
+- **Installed package manifests.** Windows exposes package identity, display text, and declared
+  extensions such as file associations. These are available locally and can help identify an app,
+  but the manifest has no general Store category. An image association alone can describe an
+  editor, viewer, or converter. Descriptions can be localized or point at package resources.
+  [Manifest properties](https://learn.microsoft.com/en-us/uwp/schemas/appxpackage/uapmanifestschema/element-properties)
+  · [File associations](https://learn.microsoft.com/en-us/windows/apps/develop/launch/handle-file-activation)
+- **Windows' game list.** The documented game enumeration API can query by package family. It
+  requires Microsoft to provision the developer account for the `gameList` capability, so it
+  cannot serve as a general fallback for installations of Tempora.
+  [GameList.FindAllAsync](https://learn.microsoft.com/en-us/uwp/api/windows.gaming.preview.gamesenumeration.gamelist.findallasync?view=winrt-28000)
+- **Microsoft Store listings.** Listings have categories, but their taxonomy is broader than
+  Tempora's and their Store product IDs differ from package family names. WinGet exposes a separate
+  `msstore` source for discovery. The documented submission API only retrieves an account's own
+  apps. None of those interfaces establishes a bulk feed of arbitrary Store categories joined to
+  package family names. A name-only join would conflate apps with similar names, and packaged
+  suites may need an app-level match.
+  [Store categories](https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/categories-and-subcategories?pivots=store-installer-msix)
+  · [Store product IDs](https://learn.microsoft.com/en-us/windows/apps/develop/launch/launch-store-app)
+  · [WinGet sources](https://learn.microsoft.com/en-us/windows/package-manager/winget/source)
+  · [Submission API](https://learn.microsoft.com/en-us/windows/uwp/monetize/get-app-data)
+
+The next step is a build-time import from a public, reproducible source that supplies a verified
+package family or app ID alongside a label. Validate the join, map unambiguous categories, and
+leave conflicting entries for manual classification. Package manifests from maintained public
+projects can seed that work without any runtime Store queries. The recorder keeps using exact
+local identities and user edits take precedence.
