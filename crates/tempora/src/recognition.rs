@@ -1,6 +1,8 @@
 pub mod catalog;
 mod game_store;
 mod installed;
+#[cfg(windows)]
+mod msi;
 mod names;
 mod package_names;
 mod products;

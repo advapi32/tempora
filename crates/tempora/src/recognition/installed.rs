@@ -4,6 +4,8 @@
 //! uninstaller it points at. The entry whose folder is the deepest ancestor of an executable
 //! owns it. Folders that hold many unrelated apps, such as `Program Files`, never count.
 
+#[cfg(any(windows, test))]
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -85,14 +87,47 @@ pub fn folders(
         display_icon.and_then(icon_file).and_then(parent),
         uninstall_string.and_then(command_file).and_then(parent),
     ];
-    for folder in candidates.into_iter().flatten() {
-        let folder = folder.replace('/', "\\").to_lowercase();
-        let folder = folder.trim_end_matches('\\').to_owned();
-        if is_specific(&folder) && !folders.contains(&folder) {
+    for folder in candidates.into_iter().flatten().filter_map(specific_folder) {
+        if !folders.contains(&folder) {
             folders.push(folder);
         }
     }
     folders
+}
+
+fn specific_folder(folder: String) -> Option<String> {
+    let folder = folder.replace('/', "\\").to_lowercase();
+    let folder = folder.trim_end_matches('\\');
+    is_specific(folder).then(|| folder.to_owned())
+}
+
+/// Adds folders from installed executable key paths for the pending MSI entries.
+#[cfg(any(windows, test))]
+fn recover_msi_folders(
+    mut pending: Vec<InstalledApp>,
+    component_paths: impl FnOnce(&HashSet<String>) -> HashMap<String, Vec<String>>,
+) -> impl Iterator<Item = InstalledApp> {
+    let products = pending
+        .iter()
+        .map(|app| app.entry.to_ascii_uppercase())
+        .collect();
+    let paths = if pending.is_empty() {
+        HashMap::new()
+    } else {
+        component_paths(&products)
+    };
+    for app in &mut pending {
+        if let Some(files) = paths.get(&app.entry.to_ascii_uppercase()) {
+            app.folders = files
+                .iter()
+                .filter(|file| file.to_ascii_lowercase().ends_with(".exe"))
+                .filter_map(|file| parent(file.clone()).and_then(specific_folder))
+                .collect();
+            app.folders.sort_unstable();
+            app.folders.dedup();
+        }
+    }
+    pending.into_iter().filter(|app| !app.folders.is_empty())
 }
 
 fn unquote(text: &str) -> &str {
@@ -134,7 +169,7 @@ fn is_specific(folder: &str) -> bool {
         return false;
     }
     let parts: Vec<&str> = folder[3..].split('\\').collect();
-    if parts.iter().any(|part| part.is_empty()) {
+    if parts.iter().any(|part| matches!(*part, "" | "." | "..")) {
         return false;
     }
     const SHARED: [&str; 14] = [
@@ -162,8 +197,9 @@ pub use registry_source::RegistryInstalled;
 
 #[cfg(windows)]
 mod registry_source {
+    use super::super::msi;
     use super::super::registry::{Hive, Key};
-    use super::{InstalledApp, InstalledApps, folders};
+    use super::{InstalledApp, InstalledApps, folders, recover_msi_folders};
 
     const UNINSTALL: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
     const UNINSTALL_32: &str = r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall";
@@ -195,6 +231,8 @@ mod registry_source {
 
         fn read(&self) -> Vec<InstalledApp> {
             let mut apps = Vec::new();
+            let mut machine_msi = Vec::new();
+            let mut user_msi = Vec::new();
             for (hive, path) in ROOTS {
                 let Some(root) = Key::open_in(hive, path) else {
                     continue;
@@ -212,17 +250,28 @@ mod registry_source {
                         entry.string("DisplayIcon").as_deref(),
                         entry.string("UninstallString").as_deref(),
                     );
-                    if folders.is_empty() {
-                        continue;
-                    }
-                    apps.push(InstalledApp {
+                    let app = InstalledApp {
                         entry: name,
                         display_name: entry.string("DisplayName"),
                         publisher: entry.string("Publisher"),
                         folders,
-                    });
+                    };
+                    if !app.folders.is_empty() {
+                        apps.push(app);
+                    } else if entry.dword("WindowsInstaller") == Some(1) {
+                        match hive {
+                            Hive::LocalMachine => machine_msi.push(app),
+                            Hive::CurrentUser => user_msi.push(app),
+                        }
+                    }
                 }
             }
+            apps.extend(recover_msi_folders(machine_msi, |products| {
+                msi::component_paths(msi::MACHINE, products)
+            }));
+            apps.extend(recover_msi_folders(user_msi, |products| {
+                msi::component_paths(msi::CURRENT_USER, products)
+            }));
             apps
         }
     }
@@ -279,6 +328,58 @@ mod tests {
                 "{location:?} {icon:?} {uninstall:?}"
             );
         }
+    }
+
+    #[test]
+    fn msi_folders_follow_the_same_owner_rules_as_uninstall_paths() {
+        let recovered =
+            recover_msi_folders(vec![app("msi", &[]), app("missing", &[])], |products| {
+                assert!(products.contains("MSI"));
+                HashMap::from([(
+                    "MSI".into(),
+                    [
+                        r"D:\Apps\Toolkit\Editor.exe",
+                        r"d:\apps\toolkit\Viewer.EXE",
+                        r"D:\Apps\Toolkit\Shared\library.dll",
+                        r"C:\Program Files\Shared.exe",
+                        r"21:\Registry\Value.exe",
+                        r"\\server\share\remote.exe",
+                    ]
+                    .map(String::from)
+                    .to_vec(),
+                )])
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(recovered, [app("msi", &[r"d:\apps\toolkit"])]);
+        let mut installed = Installed::new(Box::new(Fake {
+            apps: [
+                recovered,
+                vec![app("regular", &[r"d:\apps\toolkit\extras"])],
+            ]
+            .concat(),
+            stamp: Rc::new(Cell::new(1)),
+            reads: Rc::new(Cell::new(0)),
+        }));
+        assert_eq!(
+            installed
+                .owner(Path::new(r"D:\Apps\Toolkit\Editor.exe"))
+                .unwrap()
+                .entry,
+            "msi"
+        );
+        assert_eq!(
+            installed
+                .owner(Path::new(r"D:\Apps\Toolkit\Extras\Editor.exe"))
+                .unwrap()
+                .entry,
+            "regular"
+        );
+        installed.apps.push(app("shared", &[r"d:\apps\toolkit"]));
+        assert!(
+            installed
+                .owner(Path::new(r"D:\Apps\Toolkit\Editor.exe"))
+                .is_none()
+        );
     }
 
     struct Fake {
