@@ -27,6 +27,8 @@ pub(super) enum Popup {
     AppMenu(String, egui::Rect),
     More,
     AddApp(egui::Rect),
+    /// The color picker for the custom theme color with this name.
+    Color(&'static str),
 }
 
 /// A zero-size anchor at the pointer, for the app menu opened by a right-click.
@@ -1075,7 +1077,12 @@ mod render_tests {
             let output = frame(&ctx, &mut dashboard, size);
             for label in [
                 "Start at sign-in",
-                "Appearance",
+                "Theme",
+                "Tidepool",
+                "Porcelain",
+                "Afterglow",
+                "Midnight",
+                "Custom",
                 "Week starts on",
                 "Idle threshold",
                 "Excluded apps",
@@ -1093,6 +1100,175 @@ mod render_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn choosing_custom_shows_its_colors_started_from_the_theme_in_use() {
+        use crate::dashboard::theme::ThemeChoice;
+        let ctx = Context::default();
+        let mut dashboard = Dashboard::for_test(&ctx);
+        dashboard.recorder = Some(status(true));
+        dashboard.nav.section(Page::Settings);
+        dashboard.prefs.choose_theme(&ctx, ThemeChoice::Midnight);
+        let output = frame(&ctx, &mut dashboard, [1100.0, 2600.0]);
+        assert!(!has(&output, "Secondary text"), "{:?}", texts(&output));
+
+        dashboard.prefs.choose_theme(&ctx, ThemeChoice::Custom);
+        let output = frame(&ctx, &mut dashboard, [1100.0, 2600.0]);
+        for label in [
+            "Background",
+            "Cards",
+            "Borders",
+            "Secondary text",
+            "Accent",
+            "Reset",
+            "#0B1020",
+            "#8AA4FF",
+        ] {
+            assert!(has(&output, label), "custom {label}: {:?}", texts(&output));
+        }
+
+        // Another theme keeps the custom colors for when Custom is chosen again.
+        let custom = dashboard.prefs.custom_theme;
+        dashboard.prefs.choose_theme(&ctx, ThemeChoice::Paper);
+        dashboard.prefs.choose_theme(&ctx, ThemeChoice::Custom);
+        assert_eq!(dashboard.prefs.custom_theme, custom);
+    }
+
+    #[test]
+    fn right_clicking_a_theme_copies_it_into_custom_and_reset_restores_dark() {
+        use crate::dashboard::theme::{ThemeChoice, ThemeColors};
+        let ctx = Context::default();
+        let mut dashboard = Dashboard::for_test(&ctx);
+        dashboard.recorder = Some(status(true));
+        dashboard.nav.section(Page::Settings);
+        dashboard.prefs.choose_theme(&ctx, ThemeChoice::Custom);
+        let output = pointer_frame(&ctx, &mut dashboard, vec![]);
+        // The tile's preview sits above its name.
+        let afterglow = text_rects(&output, "Afterglow")[0].center_top() - vec2(0.0, 32.0);
+        pointer_click(
+            &ctx,
+            &mut dashboard,
+            afterglow,
+            egui::PointerButton::Secondary,
+        );
+        let output = pointer_frame(&ctx, &mut dashboard, vec![]);
+        assert_eq!(dashboard.prefs.appearance, ThemeChoice::Custom);
+        assert!(has(&output, "#FFAD88"), "{:?}", texts(&output));
+
+        let reset = text_rects(&output, "Reset")[0].center();
+        pointer_click(&ctx, &mut dashboard, reset, egui::PointerButton::Primary);
+        assert_eq!(dashboard.prefs.custom_theme, Some(ThemeColors::DEFAULT));
+
+        // Right-clicking does nothing while another theme is chosen.
+        dashboard.prefs.choose_theme(&ctx, ThemeChoice::Midnight);
+        pointer_frame(&ctx, &mut dashboard, vec![]);
+        pointer_click(
+            &ctx,
+            &mut dashboard,
+            afterglow,
+            egui::PointerButton::Secondary,
+        );
+        assert_eq!(dashboard.prefs.appearance, ThemeChoice::Midnight);
+        assert_eq!(dashboard.prefs.custom_theme, Some(ThemeColors::DEFAULT));
+    }
+
+    #[test]
+    fn shift_f10_on_a_focused_theme_copies_it_into_custom() {
+        use crate::dashboard::theme::ThemeChoice;
+        let ctx = Context::default();
+        let mut dashboard = Dashboard::for_test(&ctx);
+        dashboard.recorder = Some(status(true));
+        dashboard.nav.section(Page::Settings);
+        dashboard.prefs.choose_theme(&ctx, ThemeChoice::Custom);
+        pointer_frame(&ctx, &mut dashboard, vec![]);
+        ctx.memory_mut(|memory| {
+            memory.request_focus(super::settings::theme_tile_id(ThemeChoice::Paper));
+        });
+        pointer_frame(&ctx, &mut dashboard, vec![]);
+        let key = |pressed| egui::Event::Key {
+            key: egui::Key::F10,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::SHIFT,
+        };
+        pointer_frame(&ctx, &mut dashboard, vec![key(true), key(false)]);
+        assert_eq!(dashboard.prefs.appearance, ThemeChoice::Custom);
+        assert_eq!(
+            dashboard.prefs.custom_theme,
+            Some(ThemeChoice::Paper.colors(false, &dashboard.prefs.custom_colors(&ctx)))
+        );
+    }
+
+    #[test]
+    fn the_theme_description_keeps_its_height_when_custom_is_chosen() {
+        use super::settings::{THEME_DETAIL, THEME_DETAIL_CUSTOM};
+        use crate::dashboard::theme::ThemeChoice;
+        let ctx = Context::default();
+        let mut dashboard = Dashboard::for_test(&ctx);
+        dashboard.recorder = Some(status(true));
+        dashboard.nav.section(Page::Settings);
+        let size = [1100.0, 2600.0];
+        let height = |dashboard: &mut Dashboard, detail| {
+            let output = frame(&ctx, dashboard, size);
+            text_rects(&output, detail)[0].height()
+        };
+        let before = height(&mut dashboard, THEME_DETAIL);
+        dashboard.prefs.choose_theme(&ctx, ThemeChoice::Custom);
+        let custom = height(&mut dashboard, THEME_DETAIL_CUSTOM);
+        assert!(before < 20.0, "one line at the narrowest window: {before}");
+        assert_eq!(before, custom);
+    }
+
+    #[test]
+    fn the_custom_tile_previews_the_colors_custom_starts_from() {
+        use crate::dashboard::theme::ThemeChoice;
+        let ctx = Context::default();
+        let mut dashboard = Dashboard::for_test(&ctx);
+        dashboard.prefs.choose_theme(&ctx, ThemeChoice::Paper);
+        let paper = ThemeChoice::Paper.colors(false, &dashboard.prefs.custom_colors(&ctx));
+        assert_eq!(dashboard.prefs.custom_theme, None);
+        assert_eq!(dashboard.prefs.custom_colors(&ctx), paper);
+        dashboard.prefs.choose_theme(&ctx, ThemeChoice::Custom);
+        assert_eq!(dashboard.prefs.custom_theme, Some(paper));
+    }
+
+    #[test]
+    fn back_closes_an_open_color_picker_before_leaving_settings() {
+        use crate::dashboard::theme::ThemeChoice;
+        let ctx = Context::default();
+        let mut dashboard = Dashboard::for_test(&ctx);
+        dashboard.recorder = Some(status(true));
+        dashboard.nav.section(Page::Overview);
+        dashboard.nav.drill(Page::Settings);
+        dashboard.prefs.choose_theme(&ctx, ThemeChoice::Tidepool);
+        dashboard.prefs.choose_theme(&ctx, ThemeChoice::Custom);
+        let output = pointer_frame(&ctx, &mut dashboard, vec![]);
+        let field = text_rects(&output, "#19272A")[0].center();
+        pointer_click(&ctx, &mut dashboard, field, egui::PointerButton::Primary);
+        assert!(matches!(dashboard.popup, Some(Popup::Color("Cards"))));
+
+        let back = |pressed| egui::Event::PointerButton {
+            pos: pos2(5.0, 5.0),
+            button: egui::PointerButton::Extra1,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 1600.0))),
+                events: vec![back(true), back(false)],
+                ..egui::RawInput::default()
+            },
+            |ui| {
+                dashboard.history_navigation(ui.ctx());
+                dashboard.draw_shell(ui);
+            },
+        );
+        output.textures_delta.clear();
+        assert!(dashboard.popup.is_none());
+        assert_eq!(dashboard.nav.page(), &Page::Settings);
     }
 
     fn pointer_frame(

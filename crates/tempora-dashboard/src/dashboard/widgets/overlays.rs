@@ -28,10 +28,10 @@ pub(in crate::dashboard) fn modal(
     title: &str,
     content: impl FnOnce(&mut Ui) -> bool,
 ) -> bool {
-    let colors = Tokens::for_dark(ctx.global_style().visuals.dark_mode);
+    let colors = Tokens::of(ctx);
     let width = DIALOG_WIDTH.min(ctx.content_rect().width() - 48.0);
     let modal = egui::Modal::new(id)
-        .frame(dialog_frame(colors))
+        .frame(dialog_frame(&colors))
         .show(ctx, |ui| {
             let close = dialog_header(ui, title, width - DIALOG_INSET);
             content(ui) || close
@@ -45,7 +45,7 @@ pub(in crate::dashboard) fn dialog_preview(
     title: &str,
     content: impl FnOnce(&mut Ui),
 ) {
-    let frame = dialog_frame(Tokens::get(ui));
+    let frame = dialog_frame(&Tokens::get(ui));
     let width = ui.available_width().min(DIALOG_WIDTH);
     ui.allocate_ui_with_layout(
         vec2(ui.available_width(), 0.0),

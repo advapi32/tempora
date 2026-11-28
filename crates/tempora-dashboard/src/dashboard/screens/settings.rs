@@ -1,17 +1,17 @@
 //! Settings (`Settings` mockup). Recorder settings save immediately through `SetSettings`;
-//! appearance and week start are dashboard preferences.
+//! the theme and week start are dashboard preferences.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use chrono::Weekday;
-use eframe::egui::{self, Align, Layout, Rect, ThemePreference, Ui, vec2};
+use eframe::egui::{self, Align, Layout, Rect, Ui, vec2};
 use egui_phosphor::regular as icons;
 use tempora::model::{AppIdentity, CaptureMode, ControlRequest, Settings, database_path};
 
 use super::Popup;
 use crate::dashboard::nav::Page;
-use crate::dashboard::theme::Tokens;
+use crate::dashboard::theme::{ThemeChoice, ThemeColors, Tokens};
 use crate::dashboard::widgets::{self, Button, ButtonKind, StatusKind};
 use crate::dashboard::{APP_NAME, Dashboard, Job, format};
 
@@ -23,6 +23,12 @@ const SECTIONS: [&str; 5] = [
     "Recorder",
 ];
 const IDLE_MINUTES: [u32; 5] = [2, 5, 10, 15, 30];
+/// The Theme row's description, and its description while Custom is chosen. Keep the two
+/// about as long, so the row doesn't change height when Custom is chosen.
+pub(super) const THEME_DETAIL: &str =
+    "System follows the Windows light or dark setting. Custom uses colors you set.";
+pub(super) const THEME_DETAIL_CUSTOM: &str =
+    "Right-click a theme, or press Shift+F10 on it, to copy its colors.";
 
 #[derive(Default)]
 pub(in crate::dashboard) struct SettingsState {
@@ -77,6 +83,11 @@ fn identity(key: &str, known: &[AppIdentity]) -> (String, String, tempora::model
             Default::default(),
         ),
     }
+}
+
+/// The theme tile for `choice`, so it keeps its focus across frames.
+pub(super) fn theme_tile_id(choice: ThemeChoice) -> egui::Id {
+    egui::Id::new(("theme-tile", choice))
 }
 
 impl Dashboard {
@@ -181,27 +192,7 @@ impl Dashboard {
             if changed {
                 self.save_settings(|settings| settings.launch_at_sign_in = sign_in);
             }
-            let mut appearance = self.prefs.appearance;
-            let changed = widgets::setting_row(
-                ui,
-                "Appearance",
-                "Follows the Windows light or dark setting by default.",
-                |ui| {
-                    widgets::segmented(
-                        ui,
-                        &mut appearance,
-                        &[
-                            (ThemePreference::System, "System"),
-                            (ThemePreference::Light, "Light"),
-                            (ThemePreference::Dark, "Dark"),
-                        ],
-                    )
-                },
-            );
-            if changed {
-                self.prefs.appearance = appearance;
-                self.prefs.apply(ui.ctx());
-            }
+            self.theme_settings(ui);
             let mut week = self.prefs.week_start;
             let changed = widgets::setting_row(
                 ui,
@@ -215,6 +206,101 @@ impl Dashboard {
         })
         .response
         .rect
+    }
+
+    /// The theme tiles, and the custom theme's colors while Custom is chosen. While it is,
+    /// right-clicking another theme copies that theme's colors into it.
+    fn theme_settings(&mut self, ui: &mut Ui) {
+        let editing = self.prefs.appearance == ThemeChoice::Custom;
+        let detail = if editing {
+            THEME_DETAIL_CUSTOM
+        } else {
+            THEME_DETAIL
+        };
+        let reset = widgets::setting_row(ui, "Theme", detail, |ui| {
+            editing
+                && ui
+                    .add(Button::new("Reset", ButtonKind::Ghost).small())
+                    .on_hover_text("Reset the custom colors to Dark's")
+                    .clicked()
+        });
+        let custom = self.prefs.custom_colors(ui.ctx());
+        let (mut chosen, mut copied) = (None, None);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(12.0, 12.0);
+            for choice in ThemeChoice::ALL {
+                let previews = match choice {
+                    ThemeChoice::System => {
+                        vec![choice.colors(false, &custom), choice.colors(true, &custom)]
+                    }
+                    choice => vec![choice.colors(true, &custom)],
+                };
+                let selected = self.prefs.appearance == choice;
+                // System's colors depend on Windows, so only fixed themes can be copied.
+                let copyable =
+                    editing && !matches!(choice, ThemeChoice::System | ThemeChoice::Custom);
+                let mut tile = widgets::theme_tile(
+                    ui,
+                    theme_tile_id(choice),
+                    choice.label(),
+                    &previews,
+                    selected,
+                );
+                if copyable {
+                    tile = tile.on_hover_text(
+                        "Right-click or press Shift+F10 to copy these colors into Custom",
+                    );
+                }
+                let copy_key = || {
+                    tile.has_focus()
+                        && ui.input_mut(|input| {
+                            input.consume_key(egui::Modifiers::SHIFT, egui::Key::F10)
+                        })
+                };
+                if copyable && (tile.secondary_clicked() || copy_key()) {
+                    copied = Some(choice);
+                } else if tile.clicked() {
+                    chosen = Some(choice);
+                }
+            }
+        });
+        if let Some(choice) = chosen {
+            self.prefs.choose_theme(ui.ctx(), choice);
+        }
+        if self.prefs.appearance != ThemeChoice::Custom {
+            if matches!(self.popup, Some(Popup::Color(_))) {
+                self.popup = None;
+            }
+            return;
+        }
+        let colors = self.prefs.custom_theme.get_or_insert(ThemeColors::DEFAULT);
+        let mut changed = false;
+        if let Some(theme) = copied {
+            *colors = theme.colors(true, colors);
+            changed = true;
+        } else if reset {
+            *colors = ThemeColors::DEFAULT;
+            changed = true;
+        }
+        for (title, detail, rgba) in colors.fields() {
+            let open = matches!(self.popup, Some(Popup::Color(name)) if name == title);
+            let field = widgets::setting_row(ui, title, detail, |ui| {
+                widgets::color_field(
+                    ui,
+                    egui::Id::new(("custom-theme", title)),
+                    title,
+                    rgba,
+                    open,
+                )
+            });
+            changed |= field.changed;
+            if field.open != open {
+                self.popup = field.open.then_some(Popup::Color(title));
+            }
+        }
+        if changed {
+            self.prefs.apply(ui.ctx());
+        }
     }
 
     fn capture_card(&mut self, ui: &mut Ui, online: bool) -> Rect {

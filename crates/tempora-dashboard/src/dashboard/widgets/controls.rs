@@ -636,7 +636,7 @@ pub(in crate::dashboard) fn segmented<T: Copy + PartialEq>(
         .map(|(_, label)| control_text(ui, label).size().x + 24.0)
         .sum::<f32>()
         + 2.0 * options.len().saturating_sub(1) as f32;
-    group_frame(colors, 3, Tokens::POPOVER_RADIUS).show(ui, |ui| {
+    group_frame(&colors, 3, Tokens::POPOVER_RADIUS).show(ui, |ui| {
         ui.allocate_ui_with_layout(
             vec2(width.ceil(), 28.0),
             egui::Layout::left_to_right(egui::Align::Center),
@@ -702,7 +702,7 @@ const SEGMENT_HEIGHT: f32 = 28.0;
 /// `Button::segment`. Its height matches a regular button.
 pub(in crate::dashboard) fn button_group<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> R {
     let colors = Tokens::get(ui);
-    group_frame(colors, 3, Tokens::POPOVER_RADIUS)
+    group_frame(&colors, 3, Tokens::POPOVER_RADIUS)
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             ui.spacing_mut().interact_size.y = SEGMENT_HEIGHT;
