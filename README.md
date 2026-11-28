@@ -25,6 +25,7 @@
 - **Focused and running time.** Focused time is how long an app was in front. Running time is how long it was open, including the background. Leave a game running while you read a guide in your browser, and you'll see both.
 - **A timeline of every day.** See what you used hour by hour. Bursts of quick switching fold into one row instead of flooding the list.
 - **A library of everything you've used,** with weekly trends, sorting and search. Rename an app, change its category or group installs together; your edits always win over automatic recognition.
+- **Themes.** Dark, Light and six more, or your own: set six colors and the rest of the palette follows. With Custom chosen, right-click any theme to copy its colors.
 - **Private by design.** No account, no cloud, no network access. Tempora never reads window titles, URLs, keystrokes or screens. You can exclude any app or pause recording from the tray.
 - **Light on your PC.** A small recorder in the notification area does the tracking; the dashboard only opens when you want to look.
 
