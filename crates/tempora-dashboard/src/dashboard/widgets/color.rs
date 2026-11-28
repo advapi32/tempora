@@ -28,9 +28,10 @@ pub(in crate::dashboard) fn format_hex([r, g, b, a]: [u8; 4]) -> String {
     }
 }
 
-/// CSS `rgba(r, g, b, a)` with alpha from 0 to 1.
+/// CSS `rgba(r, g, b, a)` with alpha from 0 to 1. Three decimals tell every 8-bit alpha
+/// apart, so editing a channel keeps the alpha.
 pub(in crate::dashboard) fn format_rgba([r, g, b, a]: [u8; 4]) -> String {
-    let alpha = format!("{:.2}", f32::from(a) / 255.0);
+    let alpha = format!("{:.3}", f32::from(a) / 255.0);
     let alpha = alpha.trim_end_matches('0').trim_end_matches('.');
     format!("rgba({r}, {g}, {b}, {alpha})")
 }
@@ -122,18 +123,32 @@ fn swatch(painter: &Painter, rect: Rect, rgba: [u8; 4], border: Color32) {
     painter.rect_stroke(rect, 0, Stroke::new(1.0, border), StrokeKind::Inside);
 }
 
+/// The picker's hue, saturation and brightness for `rgba`. They come from the color channels
+/// alone, so a fully transparent color keeps its hue for when its alpha is raised.
+fn to_hsva([r, g, b, a]: [u8; 4]) -> Hsva {
+    Hsva {
+        a: f32::from(a) / 255.0,
+        ..Hsva::from_srgba_unmultiplied([r, g, b, 255])
+    }
+}
+
+fn from_hsva(hsva: Hsva) -> [u8; 4] {
+    let [r, g, b, _] = Hsva { a: 1.0, ..hsva }.to_srgba_unmultiplied();
+    [r, g, b, (hsva.a.clamp(0.0, 1.0) * 255.0).round() as u8]
+}
+
 /// A 36-high field showing a color's swatch and hex value. Clicking it opens a picker with a
 /// saturation and brightness square, hue and alpha sliders, and hex and `rgba()` fields.
-/// Returns whether the color changed.
+/// The caller keeps whether the picker is open, so the dashboard can close it like its other
+/// popovers.
 pub(in crate::dashboard) fn color_field(
     ui: &mut Ui,
     id: Id,
     label: &str,
     rgba: &mut [u8; 4],
-) -> bool {
+    open: bool,
+) -> ColorFieldOutput {
     let colors = Tokens::get(ui);
-    let open_id = id.with("open");
-    let open = ui.data(|data| data.get_temp::<bool>(open_id).unwrap_or(false));
     let size = vec2(FIELD_WIDTH, Tokens::CONTROL_HEIGHT);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let hex = format_hex(*rgba);
@@ -181,8 +196,13 @@ pub(in crate::dashboard) fn color_field(
         changed = output.inner;
         open &= !output.dismissed;
     }
-    ui.data_mut(|data| data.insert_temp(open_id, open));
-    changed
+    ColorFieldOutput { changed, open }
+}
+
+pub(in crate::dashboard) struct ColorFieldOutput {
+    pub changed: bool,
+    /// Whether the picker should stay open: false once it is dismissed.
+    pub open: bool,
 }
 
 /// The hue, saturation and brightness the picker shows, kept while it is open so the hue
@@ -199,7 +219,7 @@ fn picker(ui: &mut Ui, id: Id, rgba: &mut [u8; 4]) -> bool {
         .data(|data| data.get_temp::<PickerState>(state_id))
         .filter(|state| state.rgba == *rgba)
         .unwrap_or(PickerState {
-            hsva: Hsva::from_srgba_unmultiplied(*rgba),
+            hsva: to_hsva(*rgba),
             rgba: *rgba,
         });
     ui.set_width(PICKER_WIDTH);
@@ -209,7 +229,7 @@ fn picker(ui: &mut Ui, id: Id, rgba: &mut [u8; 4]) -> bool {
     moved |= slider(ui, &mut state.hsva, Channel::Alpha);
     let mut changed = false;
     if moved {
-        state.rgba = state.hsva.to_srgba_unmultiplied();
+        state.rgba = from_hsva(state.hsva);
         changed = state.rgba != *rgba;
         *rgba = state.rgba;
     }
@@ -224,7 +244,7 @@ fn picker(ui: &mut Ui, id: Id, rgba: &mut [u8; 4]) -> bool {
                 changed |= typed != *rgba;
                 *rgba = typed;
                 state = PickerState {
-                    hsva: Hsva::from_srgba_unmultiplied(typed),
+                    hsva: to_hsva(typed),
                     rgba: typed,
                 };
             }
@@ -375,6 +395,7 @@ const TILE_RADIUS: u8 = 8;
 /// holds one theme, or two shown side by side for a choice that switches between them.
 pub(in crate::dashboard) fn theme_tile(
     ui: &mut Ui,
+    id: Id,
     label: &str,
     previews: &[ThemeColors],
     selected: bool,
@@ -391,7 +412,8 @@ pub(in crate::dashboard) fn theme_tile(
         if selected { colors.fg } else { colors.fg_muted },
     );
     let height = PREVIEW_HEIGHT + 6.0 + text.size().y;
-    let (rect, response) = ui.allocate_exact_size(vec2(TILE_WIDTH, height), Sense::click());
+    let (rect, _) = ui.allocate_exact_size(vec2(TILE_WIDTH, height), Sense::hover());
+    let response = ui.interact(rect, id, Sense::click());
     response.widget_info(|| {
         WidgetInfo::selected(WidgetType::RadioButton, ui.is_enabled(), selected, label)
     });
@@ -512,6 +534,28 @@ mod tests {
         }
         assert_eq!(format_hex([0x1a, 0x2b, 0x3c, 255]), "#1A2B3C");
         assert_eq!(format_rgba([1, 2, 3, 255]), "rgba(1, 2, 3, 1)");
-        assert_eq!(format_rgba([1, 2, 3, 128]), "rgba(1, 2, 3, 0.5)");
+        assert_eq!(format_rgba([1, 2, 3, 128]), "rgba(1, 2, 3, 0.502)");
+        for alpha in 0..=255 {
+            let rgba = [17, 34, 51, alpha];
+            assert_eq!(parse_color(&format_rgba(rgba)), Some(rgba), "alpha {alpha}");
+        }
+    }
+
+    #[test]
+    fn a_transparent_color_keeps_its_hue_when_its_alpha_is_raised() {
+        let mut hsva = to_hsva([255, 0, 0, 0]);
+        hsva.a = 1.0;
+        assert_eq!(from_hsva(hsva), [255, 0, 0, 255]);
+        for rgba in [
+            [17, 34, 51, 1],
+            [255, 255, 255, 0],
+            [9, 9, 11, 255],
+            [200, 100, 50, 128],
+        ] {
+            let back = from_hsva(to_hsva(rgba));
+            for (a, b) in back.iter().zip(&rgba) {
+                assert!(a.abs_diff(*b) <= 1, "{rgba:?} came back as {back:?}");
+            }
+        }
     }
 }

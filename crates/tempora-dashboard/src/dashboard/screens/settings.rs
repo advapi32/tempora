@@ -79,6 +79,11 @@ fn identity(key: &str, known: &[AppIdentity]) -> (String, String, tempora::model
     }
 }
 
+/// The theme tile for `choice`, so it keeps its focus across frames.
+pub(super) fn theme_tile_id(choice: ThemeChoice) -> egui::Id {
+    egui::Id::new(("theme-tile", choice))
+}
+
 impl Dashboard {
     /// Applies a change locally and sends it to the recorder at once.
     fn save_settings(&mut self, change: impl FnOnce(&mut Settings)) {
@@ -202,7 +207,7 @@ impl Dashboard {
     fn theme_settings(&mut self, ui: &mut Ui) {
         let editing = self.prefs.appearance == ThemeChoice::Custom;
         let detail = if editing {
-            "Right-click a theme to copy its colors into Custom. Your colors are kept while another theme is chosen."
+            "Right-click a theme, or press Shift+F10 on it, to copy its colors into Custom. Your colors are kept while another theme is chosen."
         } else {
             "System follows the Windows light or dark setting. Custom uses colors you set."
         };
@@ -213,7 +218,7 @@ impl Dashboard {
                     .on_hover_text("Reset the custom colors to Dark's")
                     .clicked()
         });
-        let custom = self.prefs.custom_theme.unwrap_or(ThemeColors::DEFAULT);
+        let custom = self.prefs.custom_colors(ui.ctx());
         let (mut chosen, mut copied) = (None, None);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(12.0, 12.0);
@@ -229,14 +234,28 @@ impl Dashboard {
                 // System's colors depend on Windows, so only fixed themes can be copied.
                 let copyable =
                     editing && !matches!(choice, ThemeChoice::System | ThemeChoice::Custom);
-                let mut tile = widgets::theme_tile(ui, choice.label(), &previews, selected);
+                let mut tile = widgets::theme_tile(
+                    ui,
+                    theme_tile_id(choice),
+                    choice.label(),
+                    &previews,
+                    selected,
+                );
                 if copyable {
-                    tile = tile.on_hover_text("Right-click to copy these colors into Custom");
+                    tile = tile.on_hover_text(
+                        "Right-click or press Shift+F10 to copy these colors into Custom",
+                    );
                 }
-                if tile.clicked() {
-                    chosen = Some(choice);
-                } else if copyable && tile.secondary_clicked() {
+                let copy_key = || {
+                    tile.has_focus()
+                        && ui.input_mut(|input| {
+                            input.consume_key(egui::Modifiers::SHIFT, egui::Key::F10)
+                        })
+                };
+                if copyable && (tile.secondary_clicked() || copy_key()) {
                     copied = Some(choice);
+                } else if tile.clicked() {
+                    chosen = Some(choice);
                 }
             }
         });
@@ -244,6 +263,9 @@ impl Dashboard {
             self.prefs.choose_theme(ui.ctx(), choice);
         }
         if self.prefs.appearance != ThemeChoice::Custom {
+            if matches!(self.popup, Some(Popup::Color(_))) {
+                self.popup = None;
+            }
             return;
         }
         let colors = self.prefs.custom_theme.get_or_insert(ThemeColors::DEFAULT);
@@ -256,9 +278,20 @@ impl Dashboard {
             changed = true;
         }
         for (title, detail, rgba) in colors.fields() {
-            changed |= widgets::setting_row(ui, title, detail, |ui| {
-                widgets::color_field(ui, egui::Id::new(("custom-theme", title)), title, rgba)
+            let open = matches!(self.popup, Some(Popup::Color(name)) if name == title);
+            let field = widgets::setting_row(ui, title, detail, |ui| {
+                widgets::color_field(
+                    ui,
+                    egui::Id::new(("custom-theme", title)),
+                    title,
+                    rgba,
+                    open,
+                )
             });
+            changed |= field.changed;
+            if field.open != open {
+                self.popup = field.open.then_some(Popup::Color(title));
+            }
         }
         if changed {
             self.prefs.apply(ui.ctx());

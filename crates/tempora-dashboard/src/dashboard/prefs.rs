@@ -41,12 +41,20 @@ impl Preferences {
     /// Chooses `choice`. Choosing Custom for the first time starts it from the colors of the
     /// theme in use.
     pub fn choose_theme(&mut self, ctx: &Context, choice: ThemeChoice) {
-        if choice == ThemeChoice::Custom && self.custom_theme.is_none() {
-            let dark = ctx.theme() == eframe::egui::Theme::Dark;
-            self.custom_theme = Some(self.appearance.colors(dark, &ThemeColors::DEFAULT));
+        if choice == ThemeChoice::Custom {
+            self.custom_theme = Some(self.custom_colors(ctx));
         }
         self.appearance = choice;
         self.apply(ctx);
+    }
+
+    /// The custom colors: the saved ones, or before any are saved, those of the theme in use,
+    /// which choosing Custom would start from.
+    pub fn custom_colors(&self, ctx: &Context) -> ThemeColors {
+        self.custom_theme.unwrap_or_else(|| {
+            let dark = ctx.theme() == eframe::egui::Theme::Dark;
+            self.appearance.colors(dark, &ThemeColors::DEFAULT)
+        })
     }
 
     pub fn save(&self, storage: &mut dyn eframe::Storage) {

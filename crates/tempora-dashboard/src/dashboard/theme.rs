@@ -156,7 +156,7 @@ const fn shadow(offset: [i8; 2], blur: u8, alpha: u8) -> egui::Shadow {
 
 /// The dashboard's theme, as Settings lists them. System, Light and Dark keep the names the
 /// earlier light or dark preference was saved under, so a saved choice still loads.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
 pub(super) enum ThemeChoice {
     #[default]
     System,
@@ -370,6 +370,13 @@ fn mix(from: [u8; 4], to: [u8; 4], amount: f32) -> [u8; 4] {
     })
 }
 
+/// `color` drawn over the opaque `under`.
+fn over(color: [u8; 4], under: [u8; 4]) -> [u8; 4] {
+    let mut seen = mix(under, color, f32::from(color[3]) / 255.0);
+    seen[3] = 255;
+    seen
+}
+
 /// WCAG relative luminance of an sRGB color, ignoring alpha.
 pub(super) fn luminance(rgba: [u8; 4]) -> f32 {
     let channel = |value: u8| {
@@ -413,10 +420,17 @@ impl Tokens {
         // Outlined controls in a dark theme are a faint overlay of the text color, so they
         // read slightly lighter than whatever they sit on.
         let overlay = |alpha: u8| Color32::from_rgba_unmultiplied(text[0], text[1], text[2], alpha);
-        let primary_fg = if contrast(accent, background) >= contrast(accent, text) {
-            background
+        // The accent's label is opaque, the background's or the text's color, whichever stands
+        // out more against the accent as it shows: on a card, on the page, on the window's
+        // black.
+        let page = over(background, [0, 0, 0, 255]);
+        let card = over(surface, page);
+        let shown = over(accent, card);
+        let label = over(text, card);
+        let primary_fg = if contrast(shown, page) >= contrast(shown, label) {
+            page
         } else {
-            text
+            label
         };
         let tokens = Self {
             bg: color(background),
@@ -785,6 +799,20 @@ mod tests {
         ctx.run_ui(egui::RawInput::default(), |_| {})
             .textures_delta
             .clear();
+    }
+
+    #[test]
+    fn accent_labels_stay_opaque_and_readable_over_a_transparent_page() {
+        for background in [opaque(0x09090b), [9, 9, 11, 0], [9, 9, 11, 128]] {
+            let (tokens, _) = Tokens::from_colors(&ThemeColors {
+                background,
+                ..DARK_COLORS
+            });
+            let label = rgba(tokens.primary_fg);
+            assert_eq!(label[3], 255, "{background:?}");
+            let ratio = contrast(label, rgba(tokens.primary));
+            assert!(ratio >= 4.5, "{background:?}: {ratio:.2}");
+        }
     }
 
     #[test]

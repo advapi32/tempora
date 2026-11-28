@@ -27,6 +27,8 @@ pub(super) enum Popup {
     AppMenu(String, egui::Rect),
     More,
     AddApp(egui::Rect),
+    /// The color picker for the custom theme color with this name.
+    Color(&'static str),
 }
 
 /// A zero-size anchor at the pointer, for the app menu opened by a right-click.
@@ -1156,6 +1158,83 @@ mod render_tests {
         pointer_click(&ctx, &mut dashboard, mocha, egui::PointerButton::Secondary);
         assert_eq!(dashboard.prefs.appearance, ThemeChoice::Midnight);
         assert_eq!(dashboard.prefs.custom_theme, Some(ThemeColors::DEFAULT));
+    }
+
+    #[test]
+    fn shift_f10_on_a_focused_theme_copies_it_into_custom() {
+        use crate::dashboard::theme::ThemeChoice;
+        let ctx = Context::default();
+        let mut dashboard = Dashboard::for_test(&ctx);
+        dashboard.recorder = Some(status(true));
+        dashboard.nav.section(Page::Settings);
+        dashboard.prefs.choose_theme(&ctx, ThemeChoice::Custom);
+        pointer_frame(&ctx, &mut dashboard, vec![]);
+        ctx.memory_mut(|memory| {
+            memory.request_focus(super::settings::theme_tile_id(ThemeChoice::Paper));
+        });
+        pointer_frame(&ctx, &mut dashboard, vec![]);
+        let key = |pressed| egui::Event::Key {
+            key: egui::Key::F10,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::SHIFT,
+        };
+        pointer_frame(&ctx, &mut dashboard, vec![key(true), key(false)]);
+        assert_eq!(dashboard.prefs.appearance, ThemeChoice::Custom);
+        assert_eq!(
+            dashboard.prefs.custom_theme,
+            Some(ThemeChoice::Paper.colors(false, &dashboard.prefs.custom_colors(&ctx)))
+        );
+    }
+
+    #[test]
+    fn the_custom_tile_previews_the_colors_custom_starts_from() {
+        use crate::dashboard::theme::ThemeChoice;
+        let ctx = Context::default();
+        let mut dashboard = Dashboard::for_test(&ctx);
+        dashboard.prefs.choose_theme(&ctx, ThemeChoice::Paper);
+        let paper = ThemeChoice::Paper.colors(false, &dashboard.prefs.custom_colors(&ctx));
+        assert_eq!(dashboard.prefs.custom_theme, None);
+        assert_eq!(dashboard.prefs.custom_colors(&ctx), paper);
+        dashboard.prefs.choose_theme(&ctx, ThemeChoice::Custom);
+        assert_eq!(dashboard.prefs.custom_theme, Some(paper));
+    }
+
+    #[test]
+    fn back_closes_an_open_color_picker_before_leaving_settings() {
+        use crate::dashboard::theme::ThemeChoice;
+        let ctx = Context::default();
+        let mut dashboard = Dashboard::for_test(&ctx);
+        dashboard.recorder = Some(status(true));
+        dashboard.nav.section(Page::Overview);
+        dashboard.nav.drill(Page::Settings);
+        dashboard.prefs.choose_theme(&ctx, ThemeChoice::Custom);
+        let output = pointer_frame(&ctx, &mut dashboard, vec![]);
+        let field = text_rects(&output, "#0F0F11")[0].center();
+        pointer_click(&ctx, &mut dashboard, field, egui::PointerButton::Primary);
+        assert!(matches!(dashboard.popup, Some(Popup::Color("Cards"))));
+
+        let back = |pressed| egui::Event::PointerButton {
+            pos: pos2(5.0, 5.0),
+            button: egui::PointerButton::Extra1,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 1600.0))),
+                events: vec![back(true), back(false)],
+                ..egui::RawInput::default()
+            },
+            |ui| {
+                dashboard.history_navigation(ui.ctx());
+                dashboard.draw_shell(ui);
+            },
+        );
+        output.textures_delta.clear();
+        assert!(dashboard.popup.is_none());
+        assert_eq!(dashboard.nav.page(), &Page::Settings);
     }
 
     fn pointer_frame(
