@@ -4,6 +4,7 @@ mod installed;
 #[cfg(windows)]
 mod msi;
 mod names;
+mod office;
 mod package_names;
 mod products;
 #[cfg(windows)]
@@ -39,6 +40,7 @@ pub struct Recognizer {
     installed: Installed,
     catalog: Catalog,
     windows: Option<WindowsPrograms>,
+    click_to_run: fn(&Path) -> bool,
     /// Keys of executables whose window has been seen covering a whole monitor.
     fullscreen_seen: HashSet<String>,
 }
@@ -75,6 +77,7 @@ impl Default for Recognizer {
             .with_installed(installed)
             .with_catalog(Catalog::embedded());
         recognizer.windows = windows_programs();
+        recognizer.click_to_run = office::contains;
         recognizer
     }
 }
@@ -93,6 +96,7 @@ impl Recognizer {
             installed: Installed::new(Box::new(NoInstalledApps)),
             catalog: Catalog::empty(),
             windows: None,
+            click_to_run: |_| false,
             fullscreen_seen: HashSet::new(),
         }
     }
@@ -167,6 +171,12 @@ impl Recognizer {
                 .is_some_and(|windows| windows.contains(path))
         {
             fallback.category = Category::Utilities;
+        }
+        if fallback.category == Category::Other
+            && (self.click_to_run)(path)
+            && let Some(category) = self.catalog.package_id(catalog::OFFICE_PACKAGE_ID)
+        {
+            fallback.category = category;
         }
         if fallback.category == Category::Other
             && let Some(category) = self.catalog_category(path, file_name, version.as_ref())
@@ -428,6 +438,33 @@ mod tests {
             (r"D:\System\ThirdParty.exe", Category::Other),
             (r"D:\SystemExtra\Program.exe", Category::Other),
             (r"C:\Windows\Program.exe", Category::Other),
+        ] {
+            let identity = recognizer
+                .identify_executable(Path::new(path), fallback())
+                .unwrap();
+            assert_eq!(identity.category, expected);
+            assert_eq!(identity.key, fallback().key);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn click_to_run_programs_use_the_office_catalog_label() {
+        let (recognizer, _) = with_fakes(&[], &[]);
+        let mut recognizer = recognizer.with_catalog(catalog::build(&[(
+            &catalog::package_id_key(catalog::OFFICE_PACKAGE_ID),
+            Category::Productivity,
+        )]));
+        recognizer.click_to_run = |path| {
+            office::matches_installation(&windows_path_key(path), r"D:\Office", "OfficeRetail")
+        };
+        for (path, expected) in [
+            (
+                r"d:\office\Root\Office16\Program.exe",
+                Category::Productivity,
+            ),
+            (r"D:\Office\root\Office160\Program.exe", Category::Other),
+            (r"D:\OfficeCopy\root\Office16\Program.exe", Category::Other),
         ] {
             let identity = recognizer
                 .identify_executable(Path::new(path), fallback())
