@@ -109,7 +109,7 @@ pub(in crate::dashboard) fn category_chip(
     response
 }
 
-fn check_mark(ui: &Ui, rect: Rect, checked: bool, round: bool) {
+pub(in crate::dashboard) fn check_mark(ui: &Ui, rect: Rect, checked: bool, round: bool) {
     let colors = Tokens::get(ui);
     let radius = if round { 8 } else { 4 };
     if checked {

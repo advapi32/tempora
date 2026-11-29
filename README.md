@@ -23,17 +23,17 @@
 
 - **Recognizes games by itself.** Tempora reads the same game list Windows uses for the Game Bar, so titles from Steam, Epic, Riot, Xbox or anywhere else show up under Games with their real names. A game installed twice counts as one.
 - **Focused and running time.** Focused time is how long an app was in front. Running time is how long it was open, including the background. Leave a game running while you read a guide in your browser, and you'll see both.
-- **A timeline of every day.** See what you used hour by hour. Bursts of quick switching fold into one row instead of flooding the list.
-- **A library of everything you've used,** with weekly trends, sorting and search. Rename an app, change its category or group installs together; your edits always win over automatic recognition.
-- **Themes.** Dark, Light and six more, or your own: set six colors and the rest of the palette follows. With Custom chosen, right-click any theme to copy its colors.
+- **A timeline of every day.** See what you used hour by hour, grouped into sessions. Quick switches to chat or the browser fold into the session around them, and sustained switching shows as one mixed session.
+- **A library of everything you've used,** with weekly trends, sorting and search. Rename an app, change its category or color, or tick several to group them; your edits always win over automatic recognition.
+- **Themes.** Dark, Light and six more, or your own: set a few colors and the rest of the palette follows. Category colors can be changed too, in any theme.
 - **Private by design.** No account, no cloud, no network access. Tempora never reads window titles, URLs, keystrokes or screens. You can exclude any app or pause recording from the tray.
 - **Light on your PC.** A small recorder in the notification area does the tracking; the dashboard only opens when you want to look.
 
 ## Screenshots
 
-**Timeline.** One day, hour by hour, and every stretch of activity behind it.
+**Timeline.** One day, hour by hour, with its sessions and the apps behind them.
 
-![The Timeline: a weekday with work apps in the morning and afternoon and a game in the evening, above a list of each stretch of activity](docs/screenshots/timeline.png)
+![The Timeline: a weekday with work apps in the morning and afternoon and a game in the evening, a summary of the day above, and the day's sessions and apps below](docs/screenshots/timeline.png)
 
 **Library.** Every app with its focused and running time and a trend for the week.
 
@@ -55,7 +55,7 @@ The builds aren't code-signed yet, so Microsoft Defender SmartScreen may warn yo
 On first run, Tempora starts its recorder and asks two things: whether to track all apps or only the ones you pick, and whether to start when you sign in. That's it.
 
 - **Overview** shows your week: focused time, daily average and how much of it was gaming. Click a day to open its timeline.
-- **Library** compares apps by focused and running time. Right-click any app to edit its name or category, group it with another install, stop tracking it or delete its history.
+- **Library** compares apps by focused and running time. Right-click any app to edit its name, category or color, stop tracking it or delete its history. Tick several apps to group them or act on them together.
 - Closing the dashboard doesn't stop recording. The recorder lives in the notification area; use it to pause, resume or quit.
 
 ## Privacy

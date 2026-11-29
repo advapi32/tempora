@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use chrono_tz::Tz;
-use eframe::egui::{self, Sense, Ui, vec2};
+use eframe::egui;
 
 use crate::dashboard::format;
 use crate::dashboard::theme::Tokens;
@@ -71,16 +71,20 @@ pub(super) fn run_tip(run: &SliverRun, zone: Tz) -> widgets::LaneTip {
     }
 }
 
-/// An app's color: its palette rank, else grey.
-pub(super) fn app_color(key: Option<&str>, palette: &HashMap<String, usize>) -> egui::Color32 {
+/// An app's color on the day: its own, else grey.
+pub(super) fn app_color(
+    key: Option<&str>,
+    palette: &HashMap<String, eframe::egui::Color32>,
+) -> egui::Color32 {
     key.and_then(|key| palette.get(key))
-        .map_or(Tokens::APP_OTHER, |&index| Tokens::APP_PALETTE[index])
+        .copied()
+        .unwrap_or(Tokens::APP_OTHER)
 }
 
 pub(super) fn style(
     kind: BlockKind,
     key: Option<&str>,
-    palette: &HashMap<String, usize>,
+    palette: &HashMap<String, eframe::egui::Color32>,
 ) -> LaneStyle {
     match kind {
         BlockKind::App => LaneStyle::Solid(app_color(key, palette)),
@@ -123,9 +127,4 @@ pub(super) fn span_label(start_ms: i64, end_ms: i64, zone: Tz, pattern: &str) ->
         format::local(start_ms, zone, pattern),
         format::local(end_ms, zone, pattern)
     )
-}
-
-pub(super) fn hatch_swatch(ui: &mut Ui) {
-    let (rect, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
-    widgets::hatch_gap(ui, rect);
 }

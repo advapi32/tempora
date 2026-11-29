@@ -30,6 +30,8 @@ pub(super) struct Tokens {
     /// Fill of outlined controls (secondary buttons, inputs). In dark mode a faint white
     /// overlay, so a control reads slightly lighter than the surface it sits on.
     pub control: Color32,
+    /// The track behind segmented controls, and a switch that is off.
+    pub track: Color32,
     pub control_hover: Color32,
     pub fg: Color32,
     pub fg_muted: Color32,
@@ -66,6 +68,23 @@ struct CategoryColors {
     other: Color32,
 }
 
+impl CategoryColors {
+    fn set(&mut self, category: Category, value: Color32) {
+        let slot = match category {
+            Category::Games => &mut self.games,
+            Category::Browsers => &mut self.browsers,
+            Category::Communication => &mut self.communication,
+            Category::Media => &mut self.media,
+            Category::Productivity => &mut self.productivity,
+            Category::Development => &mut self.development,
+            Category::Creative => &mut self.creative,
+            Category::Utilities => &mut self.utilities,
+            Category::Other => &mut self.other,
+        };
+        *slot = value;
+    }
+}
+
 const DARK: Tokens = Tokens {
     bg: rgb(0x09090b),
     card: rgb(0x0f0f11),
@@ -75,6 +94,7 @@ const DARK: Tokens = Tokens {
     hover: rgb(0x1c1c20),
     group_hover: rgb(0x2a2a2e),
     control: Color32::from_rgba_premultiplied(12, 12, 12, 12),
+    track: rgb(0x1a1a1d),
     control_hover: Color32::from_rgba_premultiplied(20, 20, 20, 20),
     fg: rgb(0xfafafa),
     fg_muted: rgb(0xa1a1aa),
@@ -113,6 +133,7 @@ const LIGHT: Tokens = Tokens {
     hover: rgb(0xf4f4f5),
     group_hover: rgb(0xebebed),
     control: rgb(0xffffff),
+    track: rgb(0xf4f4f5),
     control_hover: rgb(0xf4f4f5),
     fg: rgb(0x09090b),
     fg_muted: rgb(0x52525b),
@@ -229,14 +250,28 @@ pub(super) struct ThemeColors {
     pub text: [u8; 4],
     pub secondary_text: [u8; 4],
     pub accent: [u8; 4],
+    /// Buttons, fields, segmented controls and switches that are off. Unset, they are
+    /// derived from the cards and text, as in every built-in theme.
+    #[serde(default)]
+    pub controls: Option<[u8; 4]>,
 }
 
 impl ThemeColors {
     /// The custom colors before any are saved: Dark's.
     pub const DEFAULT: Self = DARK_COLORS;
 
+    /// What the track behind segmented controls shows while Controls is unset: a small step
+    /// from the cards toward the text.
+    fn derived_track(&self) -> [u8; 4] {
+        let dark = luminance(self.background) < luminance(self.text);
+        mix(self.surface, self.text, if dark { 0.05 } else { 0.04 })
+    }
+
     /// Each color with what it paints, in the order Settings lists them.
-    pub fn fields(&mut self) -> [(&'static str, &'static str, &mut [u8; 4]); 6] {
+    pub fn fields(&mut self) -> [(&'static str, &'static str, &mut [u8; 4]); 7] {
+        // Controls start from what they show while unset, so editing begins from the
+        // theme's look.
+        let derived = self.derived_track();
         [
             (
                 "Background",
@@ -256,6 +291,11 @@ impl ThemeColors {
                 "Primary buttons, checkboxes and switches.",
                 &mut self.accent,
             ),
+            (
+                "Controls",
+                "Buttons, fields, tabs and switches that are off.",
+                self.controls.get_or_insert(derived),
+            ),
         ]
     }
 }
@@ -272,6 +312,7 @@ const DARK_COLORS: ThemeColors = ThemeColors {
     text: opaque(0xfafafa),
     secondary_text: opaque(0xa1a1aa),
     accent: opaque(0xfafafa),
+    controls: None,
 };
 
 const LIGHT_COLORS: ThemeColors = ThemeColors {
@@ -281,6 +322,7 @@ const LIGHT_COLORS: ThemeColors = ThemeColors {
     text: opaque(0x09090b),
     secondary_text: opaque(0x52525b),
     accent: opaque(0x18181b),
+    controls: None,
 };
 
 const TIDEPOOL: ThemeColors = ThemeColors {
@@ -290,6 +332,7 @@ const TIDEPOOL: ThemeColors = ThemeColors {
     text: opaque(0xedf5f2),
     secondary_text: opaque(0xaabdb9),
     accent: opaque(0x79ddc2),
+    controls: None,
 };
 
 const PORCELAIN: ThemeColors = ThemeColors {
@@ -299,6 +342,7 @@ const PORCELAIN: ThemeColors = ThemeColors {
     text: opaque(0x232631),
     secondary_text: opaque(0x555b67),
     accent: opaque(0x3d50c8),
+    controls: None,
 };
 
 const AFTERGLOW: ThemeColors = ThemeColors {
@@ -308,6 +352,7 @@ const AFTERGLOW: ThemeColors = ThemeColors {
     text: opaque(0xfaeff3),
     secondary_text: opaque(0xc4adbc),
     accent: opaque(0xffad88),
+    controls: None,
 };
 
 /// Deep blue-slate with a periwinkle accent.
@@ -318,6 +363,7 @@ const MIDNIGHT: ThemeColors = ThemeColors {
     text: opaque(0xe6eaf5),
     secondary_text: opaque(0x9aa4bf),
     accent: opaque(0x8aa4ff),
+    controls: None,
 };
 
 /// Warm espresso browns with a caramel accent.
@@ -328,6 +374,7 @@ const MOCHA: ThemeColors = ThemeColors {
     text: opaque(0xf3ece4),
     secondary_text: opaque(0xb8ab9d),
     accent: opaque(0xe8a66f),
+    controls: None,
 };
 
 /// Warm off-white paper with a terracotta accent.
@@ -338,6 +385,7 @@ const PAPER: ThemeColors = ThemeColors {
     text: opaque(0x1f1b16),
     secondary_text: opaque(0x5c5448),
     accent: opaque(0xb0502b),
+    controls: None,
 };
 
 /// The palettes for egui's light and dark visuals.
@@ -369,7 +417,12 @@ fn active(ctx: &Context, dark: bool) -> Palette {
 /// Makes `choice` the dashboard's theme; Custom uses `custom`. A theme built on a dark
 /// background shows as egui's dark visuals, and one built on a light background as its light
 /// visuals; System follows Windows between Dark and Light.
-pub(super) fn apply(ctx: &Context, choice: ThemeChoice, custom: &ThemeColors) {
+pub(super) fn apply(
+    ctx: &Context,
+    choice: ThemeChoice,
+    custom: &ThemeColors,
+    categories: &std::collections::BTreeMap<Category, [u8; 4]>,
+) {
     let mut palettes = BUILT_IN.clone();
     let preference = match choice {
         ThemeChoice::System => ThemePreference::System,
@@ -386,6 +439,16 @@ pub(super) fn apply(ctx: &Context, choice: ThemeChoice, custom: &ThemeColors) {
             }
         }
     };
+    // Chosen category colors replace the theme's in both palettes.
+    if !categories.is_empty() {
+        for palette in [&mut palettes.light, &mut palettes.dark] {
+            let mut tokens = (**palette).clone();
+            for (category, rgba) in categories {
+                tokens.categories.set(*category, color(*rgba));
+            }
+            *palette = Arc::new(tokens);
+        }
+    }
     for (theme, tokens) in [
         (egui::Theme::Light, &palettes.light),
         (egui::Theme::Dark, &palettes.dark),
@@ -450,6 +513,7 @@ impl Tokens {
             text,
             secondary_text,
             accent,
+            controls,
         } = *colors;
         let dark = luminance(background) < luminance(text);
         let base = if dark { &DARK } else { &LIGHT };
@@ -479,9 +543,25 @@ impl Tokens {
             border: color(border),
             muted: pick(0.05, 0.04),
             hover: pick(0.06, 0.04),
-            group_hover: pick(0.12, 0.08),
-            control: if dark { overlay(12) } else { color(surface) },
-            control_hover: if dark { overlay(20) } else { step(0.04) },
+            // One step past the track, so a hovered option shows against it.
+            group_hover: match controls {
+                Some(fill) => color(mix(over(fill, card), text, 0.08)),
+                None => pick(0.12, 0.08),
+            },
+            control: match controls {
+                Some(fill) => color(fill),
+                None if dark => overlay(12),
+                None => color(surface),
+            },
+            control_hover: match controls {
+                Some(fill) => color(mix(over(fill, card), text, 0.06)),
+                None if dark => overlay(20),
+                None => step(0.04),
+            },
+            track: match controls {
+                Some(fill) => color(over(fill, card)),
+                None => color(colors.derived_track()),
+            },
             fg: color(text),
             fg_muted: color(secondary_text),
             fg_subtle: color(mix(secondary_text, surface, 0.14)),
@@ -859,10 +939,40 @@ mod tests {
     }
 
     #[test]
+    fn a_controls_color_paints_buttons_tracks_and_switches_and_unset_changes_nothing() {
+        let (plain, _) = Tokens::from_colors(&MOCHA);
+        assert_eq!(
+            plain.track, plain.muted,
+            "unset, the track is the muted fill as before"
+        );
+        let red = opaque(0x802020);
+        let (tokens, _) = Tokens::from_colors(&ThemeColors {
+            controls: Some(red),
+            ..MOCHA
+        });
+        assert_eq!(tokens.track, color(red));
+        assert_eq!(tokens.control, color(red));
+        assert_ne!(
+            tokens.group_hover, tokens.track,
+            "a hovered option shows on the track"
+        );
+        assert_eq!(tokens.muted, plain.muted, "other fills are untouched");
+        // A theme saved before Controls existed still loads, with them unset.
+        let saved = r#"{"background":[9,9,11,255],"surface":[15,15,17,255],"border":[39,39,42,255],"text":[250,250,250,255],"secondary_text":[161,161,170,255],"accent":[250,250,250,255]}"#;
+        let loaded: ThemeColors = serde_json::from_str(saved).unwrap();
+        assert_eq!(loaded, DARK_COLORS);
+    }
+
+    #[test]
     fn switching_to_system_follows_windows_with_the_default_palettes() {
         let ctx = Context::default();
         setup(&ctx);
-        apply(&ctx, ThemeChoice::Midnight, &ThemeColors::DEFAULT);
+        apply(
+            &ctx,
+            ThemeChoice::Midnight,
+            &ThemeColors::DEFAULT,
+            &Default::default(),
+        );
         frame(&ctx);
         assert_eq!(ctx.theme(), egui::Theme::Dark);
         assert_eq!(Tokens::of(&ctx).bg, color(MIDNIGHT.background));
@@ -871,7 +981,12 @@ mod tests {
             color(MIDNIGHT.background)
         );
 
-        apply(&ctx, ThemeChoice::Paper, &ThemeColors::DEFAULT);
+        apply(
+            &ctx,
+            ThemeChoice::Paper,
+            &ThemeColors::DEFAULT,
+            &Default::default(),
+        );
         frame(&ctx);
         assert_eq!(ctx.theme(), egui::Theme::Light);
         assert_eq!(Tokens::of(&ctx).bg, color(PAPER.background));
@@ -880,11 +995,11 @@ mod tests {
             accent: opaque(0x00ff88),
             ..MOCHA
         };
-        apply(&ctx, ThemeChoice::Custom, &custom);
+        apply(&ctx, ThemeChoice::Custom, &custom, &Default::default());
         frame(&ctx);
         assert_eq!(Tokens::of(&ctx).primary, color(custom.accent));
 
-        apply(&ctx, ThemeChoice::System, &custom);
+        apply(&ctx, ThemeChoice::System, &custom, &Default::default());
         for (mode, expected) in [(egui::Theme::Light, &LIGHT), (egui::Theme::Dark, &DARK)] {
             let input = egui::RawInput {
                 system_theme: Some(mode),

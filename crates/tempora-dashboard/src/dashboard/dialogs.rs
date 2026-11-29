@@ -1,19 +1,23 @@
-//! Correction and deletion dialogs (`Corrections` mockup). Each shows its preview before
-//! committing through the recorder; corrections offer Undo afterwards.
+//! Correction, deletion and color dialogs (`Corrections` mockup). Corrections and deletions
+//! show their preview before committing through the recorder, and corrections offer Undo
+//! afterwards; the color dialogs apply their changes as they are made.
 
 use eframe::egui::{self, Align, Layout, RichText, Ui, vec2};
-use egui_phosphor::regular as icons;
 use tempora::model::{Category, ControlRequest};
 
 use super::nav::Page;
+use super::theme::ThemeColors;
 use super::theme::Tokens;
 use super::widgets::{self, Button, ButtonKind, DialogAction};
-use super::{AppInfo, Dashboard, DeletePreview, Job, format};
+use super::{Dashboard, DeletePreview, Job, format};
 
 pub(super) enum Dialog {
     Edit(EditDraft),
-    Group(GroupDraft),
     Delete(DeleteDraft),
+    /// Delete the history of several apps: their keys and names.
+    DeleteMany(Vec<(String, String)>),
+    /// Edit a set of colors: the custom theme's or the categories'.
+    Colors(ColorsDraft),
 }
 
 pub(super) struct EditDraft {
@@ -22,12 +26,22 @@ pub(super) struct EditDraft {
     pub category: Category,
     /// Name and category are prefilled once the app's info arrives.
     pub prefilled: bool,
+    /// The app's picked Timeline color, `None` for automatic, and what it was on opening.
+    pub color: Option<[u8; 4]>,
+    pub original_color: Option<[u8; 4]>,
+    pub picker_open: bool,
 }
 
-pub(super) struct GroupDraft {
-    pub source: String,
-    pub target: Option<String>,
-    pub search: String,
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum ColorSet {
+    Theme,
+    Categories,
+}
+
+pub(super) struct ColorsDraft {
+    pub set: ColorSet,
+    /// The color whose picker is open.
+    pub open: Option<&'static str>,
 }
 
 pub(super) struct DeleteDraft {
@@ -44,10 +58,8 @@ impl Dialog {
     pub fn info_keys(&self) -> Vec<String> {
         match self {
             Self::Edit(edit) => vec![edit.key.clone()],
-            Self::Group(group) => std::iter::once(group.source.clone())
-                .chain(group.target.clone())
-                .collect(),
             Self::Delete(delete) => delete.key.iter().cloned().collect(),
+            Self::DeleteMany(_) | Self::Colors(_) => Vec::new(),
         }
     }
 }
@@ -59,54 +71,15 @@ enum Outcome {
     /// The delete preview is stale: fetch it again before allowing the commit.
     Recheck,
     Commit(ControlRequest, &'static str),
-}
-
-/// Two-column preview rows: muted label, value.
-/// A titled block of label / value rows with an aligned label column.
-fn preview_rows(ui: &mut Ui, title: &str, rows: &[(&str, String)]) {
-    const ROW: f32 = 24.0;
-    const LABEL: f32 = 110.0;
-    let colors = Tokens::get(ui);
-    let width = ui.available_width();
-    egui::Frame::new()
-        .fill(colors.muted)
-        .stroke(egui::Stroke::new(1.0, colors.border))
-        .corner_radius(Tokens::POPOVER_RADIUS)
-        .inner_margin(egui::Margin::symmetric(14, 10))
-        .show(ui, |ui| {
-            ui.set_width(width - 30.0);
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.label(RichText::new(title).font(Tokens::medium(Tokens::SECONDARY)));
-            for (label, value) in rows {
-                let (rect, response) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), ROW), egui::Sense::hover());
-                response.widget_info(|| {
-                    egui::WidgetInfo::labeled(
-                        egui::WidgetType::Label,
-                        true,
-                        format!("{label}: {value}"),
-                    )
-                });
-                ui.painter().text(
-                    egui::pos2(rect.left(), rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    *label,
-                    egui::FontId::proportional(Tokens::SECONDARY),
-                    colors.fg_muted,
-                );
-                let mut job = egui::text::LayoutJob::simple_singleline(
-                    value.clone(),
-                    Tokens::mono(Tokens::SECONDARY),
-                    colors.fg,
-                );
-                job.wrap.max_width = (rect.width() - LABEL).max(0.0);
-                job.wrap.max_rows = 1;
-                let galley = ui.painter().layout_job(job);
-                let y = rect.center().y - galley.size().y / 2.0;
-                ui.painter()
-                    .galley(egui::pos2(rect.left() + LABEL, y), galley, colors.fg);
-            }
-        });
+    /// Edit app saved: the app's Timeline color, and the recorder request when the name or
+    /// category changed too.
+    Edited {
+        key: String,
+        color: Option<[u8; 4]>,
+        request: Option<ControlRequest>,
+    },
+    /// Several requests as one batch, with the toast to show when they are done.
+    CommitBatch(Vec<ControlRequest>, String),
 }
 
 fn description(ui: &mut Ui, text: &str) {
@@ -125,33 +98,26 @@ fn label(ui: &mut Ui, text: &str) {
     );
 }
 
-fn span(info: &AppInfo, zone: chrono_tz::Tz) -> Option<String> {
-    let app = info.all_time.as_ref()?;
-    let first = app
-        .sessions
-        .first()
-        .and_then(|session| format::local_date(session.start_ms, zone));
-    format::dates_span(first, format::local_date(app.last_seen_ms, zone))
-}
-
 impl Dashboard {
     pub(super) fn open_edit(&mut self, key: &str) {
         self.popup = None;
+        let color = self.prefs.picked_app_colors.get(key).copied();
         self.dialog = Some(Dialog::Edit(EditDraft {
             key: key.to_owned(),
             name: String::new(),
             category: Category::Other,
             prefilled: false,
+            color,
+            original_color: color,
+            picker_open: false,
         }));
     }
 
+    /// Grouping starts from the Library's selection: open it with `key` ticked.
     pub(super) fn open_group(&mut self, key: &str) {
         self.popup = None;
-        self.dialog = Some(Dialog::Group(GroupDraft {
-            source: key.to_owned(),
-            target: None,
-            search: String::new(),
-        }));
+        self.nav.section(Page::Library);
+        self.selection = vec![key.to_owned()];
     }
 
     pub(super) fn open_delete(&mut self, key: Option<&str>) {
@@ -166,6 +132,23 @@ impl Dashboard {
         self.send(Job::DeletePreview(key));
     }
 
+    pub(super) fn open_colors(&mut self, set: ColorSet) {
+        self.popup = None;
+        self.dialog = Some(Dialog::Colors(ColorsDraft { set, open: None }));
+    }
+
+    /// Asks before deleting the history of the ticked apps; one app gets the full preview.
+    pub(super) fn delete_selected(&mut self, apps: Vec<(String, String)>) {
+        match apps.as_slice() {
+            [] => {}
+            [(key, _)] => self.open_delete(Some(key)),
+            _ => {
+                self.popup = None;
+                self.dialog = Some(Dialog::DeleteMany(apps));
+            }
+        }
+    }
+
     pub(super) fn stop_tracking(&mut self, key: &str) {
         self.popup = None;
         self.pending = true;
@@ -178,11 +161,15 @@ impl Dashboard {
         };
         let title = match &dialog {
             Dialog::Edit(_) => "Edit app".to_owned(),
-            Dialog::Group(_) => "Group entries".to_owned(),
             Dialog::Delete(draft) => match (&draft.key, &draft.preview) {
                 (None, _) => "Delete all recorded history?".to_owned(),
                 (Some(_), Some(Ok(preview))) => format!("Delete {} history?", preview.name),
                 (Some(_), _) => "Delete app history?".to_owned(),
+            },
+            Dialog::DeleteMany(apps) => format!("Delete the history of {} apps?", apps.len()),
+            Dialog::Colors(draft) => match draft.set {
+                ColorSet::Theme => "Custom theme colors".to_owned(),
+                ColorSet::Categories => "Category colors".to_owned(),
             },
         };
         let mut outcome = Outcome::Keep;
@@ -190,8 +177,9 @@ impl Dashboard {
             ui.spacing_mut().item_spacing.y = 14.0;
             outcome = match &mut dialog {
                 Dialog::Edit(draft) => self.edit_body(ui, draft),
-                Dialog::Group(draft) => self.group_body(ui, draft),
                 Dialog::Delete(draft) => self.delete_body(ui, draft),
+                Dialog::DeleteMany(apps) => self.delete_many_body(ui, apps),
+                Dialog::Colors(draft) => self.colors_body(ui, draft),
             };
             !matches!(outcome, Outcome::Keep)
         });
@@ -199,6 +187,30 @@ impl Dashboard {
             Outcome::Commit(request, message) => {
                 self.after_commit(&request);
                 self.action(request, message);
+            }
+            Outcome::CommitBatch(requests, toast) => {
+                for request in &requests {
+                    self.after_commit(request);
+                }
+                self.run_batch(requests, toast);
+            }
+            Outcome::Edited {
+                key,
+                color,
+                request,
+            } => {
+                match color {
+                    Some(color) => {
+                        self.prefs.picked_app_colors.insert(key, color);
+                    }
+                    None => {
+                        self.prefs.picked_app_colors.remove(&key);
+                    }
+                }
+                match request {
+                    Some(request) => self.action(request, "App updated"),
+                    None => self.notify("App updated", false),
+                }
             }
             Outcome::Close => {}
             Outcome::Recheck => {
@@ -226,6 +238,9 @@ impl Dashboard {
                 if shown == *key =>
             {
                 self.nav.section(Page::Library);
+            }
+            (ControlRequest::DeleteHistory { key: Some(key) }, _) => {
+                self.selection.retain(|ticked| ticked != key);
             }
             _ => {}
         }
@@ -295,6 +310,39 @@ impl Dashboard {
                 }
             });
         });
+        // The app's color on the Timeline: picked here, or its automatic one.
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            label(ui, "Timeline color");
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = Tokens::CONTROL_GAP;
+                let automatic = self
+                    .prefs
+                    .automatic_app_color(&draft.key)
+                    .to_srgba_unmultiplied();
+                let mut rgba = draft.color.unwrap_or(automatic);
+                let field = widgets::color_field(
+                    ui,
+                    egui::Id::new(("edit-color", &draft.key)),
+                    "Timeline color",
+                    &mut rgba,
+                    draft.picker_open,
+                );
+                draft.picker_open = field.open;
+                if field.changed {
+                    draft.color = Some(rgba);
+                }
+                if draft.color.is_some()
+                    && ui
+                        .add(Button::new("Automatic", ButtonKind::Ghost).small())
+                        .on_hover_text("Back to the color the Timeline gives it")
+                        .clicked()
+                {
+                    draft.color = None;
+                    draft.picker_open = false;
+                }
+            });
+        });
         let automatic = info.as_ref().and_then(|info| info.automatic.clone());
         if let (Some((name, category)), Some(original)) = (&automatic, &original)
             && (name != &original.0 || *category != original.1)
@@ -326,214 +374,28 @@ impl Dashboard {
                 );
             }
         }
-        let changed = original.as_ref().is_none_or(|(name, category)| {
+        let renamed = original.as_ref().is_none_or(|(name, category)| {
             name.trim() != draft.name.trim() || *category != draft.category
         });
-        let ready =
-            self.recorder_online() && !self.pending && !draft.name.trim().is_empty() && changed;
+        let recolored = draft.color != draft.original_color;
+        // A new color alone is the dashboard's own, so it saves without the recorder.
+        let ready = !draft.name.trim().is_empty()
+            && (recolored || renamed)
+            && (!renamed || (self.recorder_online() && !self.pending));
         match widgets::dialog_footer(
             ui,
             Button::new("Save", ButtonKind::Primary),
             ready,
             "You can undo this.",
         ) {
-            Some(DialogAction::Confirm) => Outcome::Commit(
-                ControlRequest::EditApp {
+            Some(DialogAction::Confirm) => Outcome::Edited {
+                key: draft.key.clone(),
+                color: draft.color,
+                request: renamed.then(|| ControlRequest::EditApp {
                     key: draft.key.clone(),
                     name: draft.name.trim().to_owned(),
                     category: draft.category,
-                },
-                "App updated",
-            ),
-            Some(DialogAction::Cancel) => Outcome::Close,
-            None => Outcome::Keep,
-        }
-    }
-
-    fn group_body(&self, ui: &mut Ui, draft: &mut GroupDraft) -> Outcome {
-        let colors = Tokens::get(ui);
-        description(
-            ui,
-            "Count these as one app in every report. The original observations are kept.",
-        );
-        let entry = |ui: &mut Ui, key: &str, removable: bool| -> bool {
-            let info = self.info(key);
-            let app = self.apps.iter().find(|app| app.key == key);
-            let name = info
-                .as_ref()
-                .and_then(|info| info.all_time.as_ref().map(|app| app.name.clone()))
-                .or_else(|| app.map(|app| app.name.clone()))
-                .unwrap_or_else(|| key.to_owned());
-            let category = app.map_or(Category::Other, |app| app.category);
-            let mut removed = false;
-            ui.horizontal(|ui| {
-                let width = ui.available_width();
-                let detail = info.as_ref().and_then(|info| {
-                    let focused = info.all_time.as_ref()?.totals.focused_ms;
-                    Some(format!(
-                        "{} · {}",
-                        format::duration(focused),
-                        span(info, self.zone).unwrap_or_default()
-                    ))
-                });
-                let actions = if removable { 40.0 } else { 0.0 };
-                ui.allocate_ui_with_layout(
-                    vec2(width - actions, 40.0),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        widgets::app_cell_with(
-                            ui,
-                            Some(key),
-                            &name,
-                            Some(&format::source(key).line),
-                            category,
-                            28.0,
-                            |ui| {
-                                if let Some(detail) = &detail {
-                                    ui.label(
-                                        widgets::mono(detail, Tokens::CAPTION)
-                                            .color(colors.fg_subtle),
-                                    );
-                                }
-                            },
-                        );
-                    },
-                );
-                if removable {
-                    removed = ui
-                        .add(
-                            Button::new(&format!("Remove {name}"), ButtonKind::GhostIcon)
-                                .small()
-                                .with_icon(icons::X),
-                        )
-                        .clicked();
-                }
-            });
-            removed
-        };
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 6.0;
-            label(ui, "Entries");
-            entry(ui, &draft.source, false);
-            if let Some(target) = draft.target.clone()
-                && entry(ui, &target, true)
-            {
-                draft.target = None;
-            }
-            if draft.target.is_none() {
-                let width = ui.available_width() - 22.0;
-                widgets::search_field(
-                    ui,
-                    egui::Id::new("group-search"),
-                    &mut draft.search,
-                    "Add another entry…",
-                    width,
-                );
-                let query = draft.search.trim().to_lowercase();
-                if !query.is_empty() {
-                    let matches: Vec<_> = self
-                        .apps
-                        .iter()
-                        .filter(|app| app.key != draft.source)
-                        .filter(|app| {
-                            app.name.to_lowercase().contains(&query)
-                                || app.key.to_lowercase().contains(&query)
-                        })
-                        .take(6)
-                        .collect();
-                    if matches.is_empty() {
-                        ui.label(widgets::text(
-                            "No other entries match.",
-                            Tokens::SECONDARY,
-                            colors.fg_muted,
-                        ));
-                    }
-                    for app in matches {
-                        if widgets::list_item(ui, &app.name, Some(icons::PLUS), false).clicked() {
-                            draft.target = Some(app.key.clone());
-                            draft.search.clear();
-                        }
-                    }
-                }
-            }
-        });
-        if let Some(target) = &draft.target
-            && let Some(app) = self.apps.iter().find(|app| app.key == *target)
-        {
-            preview_rows(
-                ui,
-                "After grouping",
-                &[
-                    ("Name", app.name.clone()),
-                    ("Category", app.category.label().to_owned()),
-                ],
-            );
-            ui.label(widgets::text(
-                "The group uses this entry's name and category. Rename it afterwards with Edit app.",
-                Tokens::CAPTION,
-                colors.fg_subtle,
-            ));
-            let summaries = self
-                .info(&draft.source)
-                .zip(self.info(target))
-                .and_then(|(source, target)| source.all_time.clone().zip(target.all_time.clone()));
-            if let Some((source, target)) = summaries {
-                let totals = group_totals(&source, &target);
-                preview_rows(
-                    ui,
-                    "Totals after grouping",
-                    &[
-                        (
-                            "Focused",
-                            format!(
-                                "{} → {}",
-                                format::duration(totals.focused.0),
-                                format::duration(totals.focused.1)
-                            ),
-                        ),
-                        (
-                            "Running",
-                            format!(
-                                "{} → {}",
-                                format::duration(totals.running.0),
-                                format::duration(totals.running.1)
-                            ),
-                        ),
-                        (
-                            "Sessions",
-                            format!("{} → {}", totals.sessions.0, totals.sessions.1),
-                        ),
-                    ],
-                );
-                let overlap = totals.running.0 - totals.running.1;
-                if overlap >= 60_000 {
-                    ui.label(widgets::text(
-                        format!(
-                            "{} of overlapping running time is counted once.",
-                            format::duration(overlap)
-                        ),
-                        Tokens::CAPTION,
-                        colors.fg_subtle,
-                    ));
-                }
-            }
-        }
-        let ready = self.recorder_online() && !self.pending && draft.target.is_some();
-        match widgets::dialog_footer(
-            ui,
-            Button::new("Group 2 entries", ButtonKind::Primary),
-            ready,
-            "You can undo this.",
-        ) {
-            Some(DialogAction::Confirm) => match &draft.target {
-                Some(target) => Outcome::Commit(
-                    ControlRequest::GroupApps {
-                        source: draft.source.clone(),
-                        target: target.clone(),
-                    },
-                    "Entries grouped",
-                ),
-                None => Outcome::Keep,
+                }),
             },
             Some(DialogAction::Cancel) => Outcome::Close,
             None => Outcome::Keep,
@@ -637,83 +499,137 @@ impl Dashboard {
             None => Outcome::Keep,
         }
     }
-}
 
-/// Before → after totals for grouping two entries: focus is exclusive so it adds up;
-/// running time and sessions are the union of both entries' sessions.
-pub(super) struct GroupTotals {
-    pub focused: (i64, i64),
-    pub running: (i64, i64),
-    pub sessions: (usize, usize),
-}
-
-pub(super) fn group_totals(
-    source: &tempora::storage::AppSummary,
-    target: &tempora::storage::AppSummary,
-) -> GroupTotals {
-    let mut spans: Vec<(i64, i64)> = source
-        .sessions
-        .iter()
-        .chain(&target.sessions)
-        .map(|session| (session.start_ms, session.end_ms))
-        .collect();
-    spans.sort_unstable();
-    let mut merged: Vec<(i64, i64)> = Vec::new();
-    for (start, end) in spans {
-        match merged.last_mut() {
-            Some(last) if start <= last.1 => last.1 = last.1.max(end),
-            _ => merged.push((start, end)),
-        }
-    }
-    GroupTotals {
-        focused: (
-            source.totals.focused_ms + target.totals.focused_ms,
-            source.totals.focused_ms + target.totals.focused_ms,
-        ),
-        running: (
-            source.totals.running_ms + target.totals.running_ms,
-            merged.iter().map(|(start, end)| end - start).sum(),
-        ),
-        sessions: (source.sessions.len() + target.sessions.len(), merged.len()),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tempora::storage::{AppSummary, Session, Totals};
-
-    fn summary(sessions: &[(i64, i64)], focused: i64) -> AppSummary {
-        AppSummary {
-            key: String::new(),
-            name: String::new(),
-            category: Category::Games,
-            totals: Totals {
-                focused_ms: focused,
-                running_ms: sessions.iter().map(|(start, end)| end - start).sum(),
-                ..Totals::default()
-            },
-            last_seen_ms: 0,
-            days: Vec::new(),
-            sessions: sessions
-                .iter()
-                .map(|(start_ms, end_ms)| Session {
-                    start_ms: *start_ms,
-                    end_ms: *end_ms,
-                    totals: Totals::default(),
-                })
-                .collect(),
-        }
-    }
-
-    #[test]
-    fn grouping_counts_overlapping_running_time_once() {
-        let totals = group_totals(
-            &summary(&[(0, 60), (100, 160)], 50),
-            &summary(&[(40, 90)], 30),
+    fn delete_many_body(&self, ui: &mut Ui, apps: &[(String, String)]) -> Outcome {
+        let colors = Tokens::get(ui);
+        let mut names: Vec<&str> = apps.iter().take(4).map(|(_, name)| name.as_str()).collect();
+        let more = apps.len().saturating_sub(4);
+        let more = if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        };
+        names.dedup();
+        ui.add(
+            egui::Label::new(widgets::text(
+                format!(
+                    "This permanently deletes everything recorded for {}{more}. This can't be undone.",
+                    names.join(", ")
+                ),
+                Tokens::BODY,
+                colors.fg,
+            ))
+            .wrap(),
         );
-        assert_eq!(totals.focused, (80, 80));
-        assert_eq!(totals.running, (170, 150));
-        assert_eq!(totals.sessions, (3, 2));
+        ui.label(widgets::text(
+            "Want to keep the history? Stop tracking them instead to stop recording them.",
+            Tokens::CAPTION,
+            colors.fg_subtle,
+        ));
+        let label = format!("Delete {} apps' history", apps.len());
+        let ready = self.recorder_online() && !self.pending;
+        match widgets::dialog_footer(ui, Button::new(&label, ButtonKind::Danger), ready, "") {
+            Some(DialogAction::Confirm) => Outcome::CommitBatch(
+                apps.iter()
+                    .map(|(key, _)| ControlRequest::DeleteHistory {
+                        key: Some(key.clone()),
+                    })
+                    .collect(),
+                format!("History of {} apps deleted", apps.len()),
+            ),
+            Some(DialogAction::Cancel) => Outcome::Close,
+            None => Outcome::Keep,
+        }
+    }
+
+    /// A grid of the set's colors. Changes apply at once, so the page behind shows them.
+    fn colors_body(&mut self, ui: &mut Ui, draft: &mut ColorsDraft) -> Outcome {
+        let (text, customized) = match draft.set {
+            ColorSet::Theme => (
+                "The colors of the Custom theme. Hover a color for what it paints.",
+                self.prefs
+                    .custom_theme
+                    .is_some_and(|custom| custom != ThemeColors::DEFAULT),
+            ),
+            ColorSet::Categories => (
+                "Used for categories in charts, tags and app icons, in every theme.",
+                !self.prefs.category_colors.is_empty(),
+            ),
+        };
+        description(ui, text);
+        let mut changed = false;
+        match draft.set {
+            ColorSet::Theme => {
+                let custom = self.prefs.custom_theme.get_or_insert(ThemeColors::DEFAULT);
+                // Showing Controls fills in its derived color; it stays unset unless edited.
+                let controls_unset = custom.controls.is_none();
+                let items: Vec<(&'static str, &'static str, &mut [u8; 4])> =
+                    custom.fields().into_iter().collect();
+                let edited = widgets::color_grid(ui, &mut draft.open, "custom-theme", items);
+                if controls_unset && !edited.contains(&"Controls") {
+                    custom.controls = None;
+                }
+                changed |= !edited.is_empty();
+            }
+            ColorSet::Categories => {
+                let dark = ui.visuals().dark_mode;
+                let mut rgbas: Vec<[u8; 4]> = Category::ALL
+                    .iter()
+                    .map(|category| {
+                        self.prefs
+                            .category_colors
+                            .get(category)
+                            .copied()
+                            .unwrap_or_else(|| {
+                                Tokens::for_dark(dark)
+                                    .category(*category)
+                                    .to_srgba_unmultiplied()
+                            })
+                    })
+                    .collect();
+                let items: Vec<(&'static str, &'static str, &mut [u8; 4])> = Category::ALL
+                    .iter()
+                    .zip(rgbas.iter_mut())
+                    .map(|(category, rgba)| (category.label(), "", rgba))
+                    .collect();
+                for title in widgets::color_grid(ui, &mut draft.open, "category-color", items) {
+                    if let Some(index) = Category::ALL.iter().position(|c| c.label() == title) {
+                        self.prefs
+                            .category_colors
+                            .insert(Category::ALL[index], rgbas[index]);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        let (mut reset, mut done) = (false, false);
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = Tokens::CONTROL_GAP;
+                done = ui.add(Button::new("Done", ButtonKind::Primary)).clicked();
+                if customized
+                    && ui
+                        .add(Button::new("Reset", ButtonKind::Ghost))
+                        .on_hover_text(match draft.set {
+                            ColorSet::Theme => "Back to Dark's colors",
+                            ColorSet::Categories => "Back to the theme's colors",
+                        })
+                        .clicked()
+                {
+                    reset = true;
+                }
+            });
+        });
+        if reset {
+            match draft.set {
+                ColorSet::Theme => self.prefs.custom_theme = Some(ThemeColors::DEFAULT),
+                ColorSet::Categories => self.prefs.category_colors.clear(),
+            }
+            changed = true;
+        }
+        if changed {
+            self.prefs.apply(ui.ctx());
+        }
+        if done { Outcome::Close } else { Outcome::Keep }
     }
 }

@@ -1,10 +1,11 @@
-//! Day page: the lane of what was in front, the day's apps and the activity behind them.
+//! Day page: a summary of the day, the lane of what was in front, and its sessions and apps.
 
-mod activity;
-mod activity_card;
+mod apps_card;
+mod card;
 mod lane;
 mod model;
-mod this_day;
+mod sessions;
+mod sessions_card;
 
 use std::collections::HashMap;
 
@@ -14,18 +15,19 @@ use eframe::egui::{
 };
 use egui_phosphor::regular as icons;
 
-use activity::{ActivityRow, Stretch, activity_rows};
-use activity_card::*;
+use apps_card::*;
 use lane::*;
 pub(in crate::dashboard) use model::*;
-use this_day::*;
+use sessions::{Session, group_sessions, longest};
+use sessions_card::*;
 
 use super::pointer_anchor;
-use crate::dashboard::nav::{DayZoom, Page, Period, View};
+use crate::dashboard::nav::{DayZoom, Page, View};
 use crate::dashboard::theme::Tokens;
 use crate::dashboard::widgets::motion::{self, Ease};
 use crate::dashboard::widgets::{self, Button, ButtonKind, LaneBlock};
 use crate::dashboard::{Dashboard, format};
+use tempora::model::Category;
 
 fn origin_crumb(origin: Option<&View>) -> String {
     match origin {
@@ -43,17 +45,7 @@ fn origin_crumb(origin: Option<&View>) -> String {
     }
 }
 
-fn back_label(origin: &View) -> &'static str {
-    match (&origin.page, origin.period) {
-        (Page::Overview | Page::Library, Period::Week) => "Back to week",
-        (Page::Overview | Page::Library, Period::Month) => "Back to month",
-        (Page::App(_), _) => "Back to app",
-        _ => "Back",
-    }
-}
-
 enum DayAction {
-    Back,
     Crumb,
     Shift(i64),
     /// The app to highlight in the lane, or none.
@@ -64,18 +56,15 @@ enum DayAction {
     Edit(String),
     /// A new lane zoom, from a pick, the wheel or a pan.
     Zoom(DayZoom),
+    /// Zoom the lane to a session's span, or back out when it is zoomed to it already.
+    Session((i64, i64)),
 }
 
 impl Dashboard {
-    pub(super) fn day_timeline(&mut self, ui: &mut Ui, date: NaiveDate, wide: bool) {
-        let colors = Tokens::get(ui);
+    pub(super) fn day_timeline(&mut self, ui: &mut Ui, date: NaiveDate, _wide: bool) {
         let mut action = None;
         let origin = self.nav.origin().cloned();
-        let day_title = date.format("%A, %b %-d").to_string();
         let crumb = origin_crumb(origin.as_ref());
-        if widgets::breadcrumb(ui, &[&crumb, &day_title]) == Some(0) {
-            action = Some(DayAction::Crumb);
-        }
         let key = (date, self.nav.view.exclude_idle);
         // The previous day stays up while this one loads, drawn as the day it is.
         let shown = self
@@ -89,79 +78,22 @@ impl Dashboard {
             .map(|(loaded, report)| day_vm(report, *loaded, self.zone));
         let today = self.today();
         let online = self.recorder_online();
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            if let Some(origin) = &origin
-                && ui
-                    .add(
-                        Button::new(back_label(origin), ButtonKind::Secondary)
-                            .with_icon(icons::ARROW_LEFT),
-                    )
-                    .clicked()
-            {
-                action = Some(DayAction::Back);
-            }
-            let previous = date.pred_opt().unwrap_or(date).format("%A %b %-d");
-            if ui
-                .add(Button::icon(
-                    &format!("Previous day, {previous}"),
-                    icons::CARET_LEFT,
-                ))
-                .clicked()
-            {
-                action = Some(DayAction::Shift(-1));
-            }
-            let next = date.succ_opt().unwrap_or(date).format("%A %b %-d");
-            if ui
-                .add_enabled(
-                    date < today,
-                    Button::icon(&format!("Next day, {next}"), icons::CARET_RIGHT),
-                )
-                .clicked()
-            {
-                action = Some(DayAction::Shift(1));
-            }
-            if let Some(vm) = &vm {
-                ui.add_space(8.0);
-                // Scoped, so only the totals fade and the zoom presets beside them stay crisp.
-                ui.scope(|ui| {
-                    Self::dim_while_stale(ui, "day-totals", stale);
-                    for (index, (value, label)) in
-                        [(vm.focused_ms, "focused"), (vm.gaps_ms, "in gaps")]
-                            .into_iter()
-                            .enumerate()
-                    {
-                        let number = ui.label(
-                            RichText::new(format::duration(value))
-                                .font(Tokens::mono_medium(Tokens::SECONDARY)),
-                        );
-                        if index == 0 && vm.unknown_ms >= MINUTE {
-                            number.on_hover_text(format!(
-                                "Another {} couldn't be attributed to an app.",
-                                format::duration(vm.unknown_ms)
-                            ));
-                        }
-                        ui.label(widgets::text(label, Tokens::SECONDARY, colors.fg_muted));
-                        ui.add_space(8.0);
-                    }
-                });
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let mut zoom = self.nav.view.zoom;
-                widgets::segmented(
-                    ui,
-                    &mut zoom,
-                    &[
-                        (DayZoom::Active, "Active hours"),
-                        (DayZoom::FullDay, "24 hours"),
-                        (DayZoom::Evening, "Evening"),
-                    ],
-                );
-                if zoom != self.nav.view.zoom {
-                    self.nav.view.set_zoom(zoom);
-                }
-            });
-        });
+        let day_title = if date == today {
+            "Today".to_owned()
+        } else {
+            date.format("%A, %b %-d").to_string()
+        };
+        if widgets::breadcrumb(ui, &[&crumb, &day_title]) == Some(0) {
+            action = Some(DayAction::Crumb);
+        }
+        // Sessions span the whole day, whatever the lane shows.
+        let sessions: Vec<Session> = match (&report, &vm) {
+            (Some(report), Some(vm)) => group_sessions(&report.timeline, vm.day, &names(report)),
+            _ => Vec::new(),
+        };
+        if let Some(next) = self.day_summary(ui, date, today, vm.as_ref(), &sessions, stale) {
+            action = Some(next);
+        }
         Self::dim_while_stale(ui, "day-body", stale);
         if let Some(error) = self.day_report.error(&key) {
             widgets::banner(
@@ -183,58 +115,83 @@ impl Dashboard {
             }
             Some(vm) => {
                 let lane_window = window(vm, self.nav.view.zoom);
-                let palette = app_colors(&vm.apps);
-                let rows = report
-                    .as_ref()
-                    .map(|report| activity_rows(&report.timeline, lane_window, &names(report)))
-                    .unwrap_or_default();
+                // Each app keeps the palette slot it was first given, on every day.
+                assign_app_slots(&mut self.prefs.app_slots, &vm.apps);
+                let palette: HashMap<String, egui::Color32> = vm
+                    .apps
+                    .iter()
+                    .filter_map(|app| {
+                        let color = self.prefs.app_color(&app.key)?;
+                        Some((app.key.clone(), color))
+                    })
+                    .collect();
+                let categories: HashMap<String, Category> = vm
+                    .apps
+                    .iter()
+                    .map(|app| (app.key.clone(), app.category))
+                    .collect();
                 let highlight = highlight_key(vm, self.nav.view.lane_app.as_deref());
-                if let Some(next) =
-                    self.lanes_card(ui, vm, lane_window, &palette, highlight.as_deref())
-                {
+                // The session the lane is zoomed to, outlined in it and marked in the list.
+                let view = &self.nav.view;
+                let selected = sessions
+                    .iter()
+                    .map(Session::span)
+                    .find(|span| view.zoomed() && session_zoom(*span, vm, view) == view.zoom);
+                // The list is drawn below the lane, so this frame uses what it reported last.
+                let previewed: Option<(i64, i64)> =
+                    ui.data(|data| data.get_temp(session_preview_id()));
+                if let Some(next) = self.lanes_card(
+                    ui,
+                    vm,
+                    lane_window,
+                    &palette,
+                    highlight.as_deref(),
+                    previewed.or(selected),
+                    date == today,
+                ) {
                     action = Some(next);
                 }
                 let viewport_bottom = self.viewport_bottom;
-                let zone = self.zone;
-                let next = if wide {
-                    let gap = Tokens::GRID_GAP + 4.0;
-                    let width = ui.available_width();
-                    let side = (width * 0.3).max(300.0);
+                let context = SessionsContext {
+                    palette: &palette,
+                    categories: &categories,
+                    window: lane_window,
+                    selected,
+                    zone: self.zone,
+                    online,
+                };
+                // Side by side at 1.35 : 1, each its natural height. Never stacked: the window
+                // is never narrow enough that pushing Apps below it would be better.
+                let width = ui.available_width();
+                let next = {
+                    let gap = 20.0;
+                    let sessions_width = ((width - gap) * 1.35 / 2.35).floor();
+                    let apps_width = width - gap - sessions_width;
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
                         let first = ui
                             .allocate_ui_with_layout(
-                                vec2(width - side - gap, 0.0),
+                                vec2(sessions_width, 0.0),
                                 Layout::top_down(Align::Min),
                                 |ui| {
-                                    ui.set_width(width - side - gap);
-                                    activity_card(
-                                        ui,
-                                        &rows,
-                                        &palette,
-                                        zone,
-                                        viewport_bottom,
-                                        online,
-                                    )
+                                    ui.set_width(sessions_width);
+                                    sessions_card(ui, &sessions, &context, viewport_bottom)
                                 },
                             )
                             .inner;
                         let second = ui
                             .allocate_ui_with_layout(
-                                vec2(side, 0.0),
+                                vec2(apps_width, 0.0),
                                 Layout::top_down(Align::Min),
                                 |ui| {
-                                    ui.set_width(side);
-                                    this_day_card(ui, vm, viewport_bottom, online)
+                                    ui.set_width(apps_width);
+                                    apps_card(ui, vm, &palette, viewport_bottom, online)
                                 },
                             )
                             .inner;
                         first.or(second)
                     })
                     .inner
-                } else {
-                    let first = activity_card(ui, &rows, &palette, zone, viewport_bottom, online);
-                    first.or_else(|| this_day_card(ui, vm, viewport_bottom, online))
                 };
                 if let Some(next) = next {
                     action = Some(next);
@@ -247,9 +204,6 @@ impl Dashboard {
             None => {}
         }
         match action {
-            Some(DayAction::Back) => {
-                self.nav.go_back();
-            }
             Some(DayAction::Crumb) => {
                 if !self.nav.go_back() {
                     self.nav.section(Page::Overview);
@@ -266,17 +220,179 @@ impl Dashboard {
             // Only produced while the recorder is online (see `row_action`).
             Some(DayAction::Edit(key)) => self.open_edit(&key),
             Some(DayAction::Zoom(zoom)) => self.nav.view.set_zoom(zoom),
+            Some(DayAction::Session(span)) => {
+                if let Some(vm) = &vm {
+                    let zoom = session_zoom(span, vm, &self.nav.view);
+                    if self.nav.view.zoom == zoom {
+                        self.nav.view.reset_zoom();
+                    } else {
+                        self.nav.view.set_zoom(zoom);
+                    }
+                }
+            }
             None => {}
         }
     }
 
+    /// The day at a glance: focused time, when it was active, its longest session and its main
+    /// category, with the day stepper and zoom presets on the right.
+    fn day_summary(
+        &mut self,
+        ui: &mut Ui,
+        date: NaiveDate,
+        today: NaiveDate,
+        vm: Option<&DayVm>,
+        sessions: &[Session],
+        stale: bool,
+    ) -> Option<DayAction> {
+        let colors = Tokens::get(ui);
+        let zone = self.zone;
+        let mut action = None;
+        let width = ui.available_width();
+        ui.allocate_ui_with_layout(
+            vec2(width, 56.0),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let mut zoom = self.nav.view.zoom;
+                widgets::segmented(
+                    ui,
+                    &mut zoom,
+                    &[
+                        (DayZoom::Active, "Active hours"),
+                        (DayZoom::FullDay, "24 hours"),
+                        (DayZoom::Evening, "Evening"),
+                    ],
+                );
+                if zoom != self.nav.view.zoom {
+                    self.nav.view.set_zoom(zoom);
+                }
+                let next = date.succ_opt().unwrap_or(date).format("%A %b %-d");
+                if ui
+                    .add_enabled(
+                        date < today,
+                        Button::icon(&format!("Next day, {next}"), icons::CARET_RIGHT),
+                    )
+                    .clicked()
+                {
+                    action = Some(DayAction::Shift(1));
+                }
+                let previous = date.pred_opt().unwrap_or(date).format("%A %b %-d");
+                if ui
+                    .add(Button::icon(
+                        &format!("Previous day, {previous}"),
+                        icons::CARET_LEFT,
+                    ))
+                    .clicked()
+                {
+                    action = Some(DayAction::Shift(-1));
+                }
+                ui.add_space(24.0);
+                let Some(vm) = vm else {
+                    return;
+                };
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    Self::dim_while_stale(ui, "day-totals", stale);
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let number = ui.label(
+                        RichText::new(format::duration(vm.focused_ms)).font(Tokens::semibold(36.0)),
+                    );
+                    // No label beside it; the hover says what the number is.
+                    number.on_hover_text(if vm.unknown_ms >= MINUTE {
+                        format!(
+                            "Focused time. Another {} couldn't be attributed to an app.",
+                            format::duration(vm.unknown_ms)
+                        )
+                    } else {
+                        "Focused time".to_owned()
+                    });
+                    ui.add_space(24.0);
+                    let mut stats: Vec<(&str, String)> = Vec::new();
+                    if let Some((start, end)) = vm.active() {
+                        // Activity up to midnight ends at 24:00, not at the next day's 00:00.
+                        let until = if end >= vm.day.1 {
+                            "24:00".to_owned()
+                        } else {
+                            format::local(end, zone, "%H:%M")
+                        };
+                        stats.push((
+                            "Active",
+                            format!("{} – {until}", format::local(start, zone, "%H:%M")),
+                        ));
+                    }
+                    if let Some(session) = longest(sessions) {
+                        stats.push((
+                            "Longest session",
+                            format!(
+                                "{} · {}",
+                                session.app().name,
+                                format::duration(session.end_ms - session.start_ms)
+                            ),
+                        ));
+                    }
+                    if let Some((category, ms)) = vm.mostly {
+                        let share = format::percent(ms, vm.focused_ms).unwrap_or(0);
+                        stats.push(("Mostly", format!("{} · {share}%", category.label())));
+                    }
+                    ui.spacing_mut().item_spacing.x = 28.0;
+                    for (label, value) in stats {
+                        // Wide enough for the label on one line and the value up to 220 px,
+                        // so the header keeps its height whatever the day's values are. Stats
+                        // that no longer fit beside the controls are left out.
+                        let measure = |text: &str, font| {
+                            ui.painter()
+                                .layout_no_wrap(text.to_owned(), font, colors.fg)
+                                .size()
+                                .x
+                                .ceil()
+                        };
+                        let wanted = measure(&value, Tokens::medium(Tokens::SECONDARY))
+                            .min(220.0)
+                            .max(measure(label, egui::FontId::proportional(Tokens::CAPTION)));
+                        if ui.available_width() < wanted {
+                            break;
+                        }
+                        ui.allocate_ui_with_layout(
+                            vec2(wanted, 36.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.add(
+                                    egui::Label::new(widgets::text(
+                                        label,
+                                        Tokens::CAPTION,
+                                        colors.fg_muted,
+                                    ))
+                                    .extend()
+                                    .selectable(false),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(value)
+                                            .font(Tokens::medium(Tokens::SECONDARY)),
+                                    )
+                                    .truncate()
+                                    .selectable(false),
+                                );
+                            },
+                        );
+                    }
+                });
+            },
+        );
+        action
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn lanes_card(
         &mut self,
         ui: &mut Ui,
         vm: &DayVm,
         target: (i64, i64),
-        palette: &HashMap<String, usize>,
+        palette: &HashMap<String, egui::Color32>,
         highlight: Option<&str>,
+        outline: Option<(i64, i64)>,
+        today: bool,
     ) -> Option<DayAction> {
         let colors = Tokens::get(ui);
         let ctx = ui.ctx().clone();
@@ -347,13 +463,17 @@ impl Dashboard {
             let mut clear_highlight = false;
             ui.spacing_mut().item_spacing.y = 14.0;
             let hint = if zoomed {
-                "Shift+scroll pans. Double-click or press Esc to zoom back out."
+                "Shift+scroll pans · Double-click or Esc zooms out"
             } else {
-                "Drag across the lane to zoom in. Ctrl+scroll zooms, Shift+scroll pans."
+                "Drag to zoom · Ctrl+scroll zooms · Shift+scroll pans"
             };
-            widgets::section_header(ui, "What you were using", Some(hint), |ui| {
-                // Always reserve the chip's height so highlighting doesn't shift the lane.
-                ui.allocate_exact_size(vec2(0.0, widgets::FILTER_CHIP_HEIGHT), Sense::hover());
+            widgets::section_header(ui, "What you were using", None, |ui| {
+                // Always reserve the tallest control's height (Reset zoom, then the chip) so
+                // zooming or highlighting doesn't shift the lane.
+                ui.allocate_exact_size(
+                    vec2(0.0, Tokens::SMALL_HEIGHT.max(widgets::FILTER_CHIP_HEIGHT)),
+                    Sense::hover(),
+                );
                 if zoomed
                     && ui
                         .add(
@@ -373,8 +493,21 @@ impl Dashboard {
                 {
                     clear_highlight = true;
                 }
+                ui.add(
+                    egui::Label::new(widgets::text(hint, Tokens::CAPTION, colors.fg_subtle))
+                        .truncate(),
+                );
             });
-            widgets::lane_axis(ui, &ticks);
+            // The now pill covers the axis there, so labels within 48 px of it are left out.
+            let now_at = today.then(|| at(chrono::Utc::now().timestamp_millis()));
+            let labels: Vec<(f32, String)> = ticks
+                .iter()
+                .filter(|(tick, _)| {
+                    now_at.is_none_or(|now| (tick - now).abs() * lane_width >= 48.0)
+                })
+                .cloned()
+                .collect();
+            widgets::lane_axis(ui, &labels);
             // Slivers too thin to see merge into one block per run.
             let visible_foreground: Vec<&BlockVm> = vm.foreground.iter().filter(visible).collect();
             // The app of each block, for a right-click; merged runs have none.
@@ -430,8 +563,14 @@ impl Dashboard {
                 span: &span,
             };
             let track = ui.cursor().min;
+            let framed = outline.map(|(start, end)| (at(start), at(end)));
             let response =
-                widgets::lane(ui, 44.0, &tick_positions, &foreground, None, Some(&scale));
+                widgets::lane(ui, 44.0, &tick_positions, &foreground, framed, Some(&scale));
+            if today {
+                let now = chrono::Utc::now().timestamp_millis();
+                let rect = Rect::from_min_size(track, vec2(lane_width, 44.0));
+                widgets::lane_marker(ui, rect, at(now), "now");
+            }
             if foreground.is_empty() {
                 let rect = Rect::from_min_size(track, vec2(lane_width, 44.0));
                 ui.new_child(UiBuilder::new().max_rect(rect))
@@ -498,19 +637,19 @@ impl Dashboard {
             }
             // The legend is the summary: each top app with its focused time in the day. Hover
             // an app to preview its highlight; click to keep it.
-            let mut top: Vec<(usize, &DayApp)> = vm
+            // Most focused first, as the day's apps are listed.
+            let top: Vec<(egui::Color32, &DayApp)> = vm
                 .apps
                 .iter()
-                .filter_map(|app| palette.get(&app.key).map(|&index| (index, app)))
+                .filter_map(|app| palette.get(&app.key).map(|&color| (color, app)))
                 .collect();
-            top.sort_by_key(|(index, _)| *index);
             let other_ms = other_focus_ms(&vm.apps, palette);
             let mut hovered_app = None;
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 16.0;
-                for (index, app) in &top {
+                for (color, app) in &top {
                     let on = highlight == Some(app.key.as_str());
-                    let color = Tokens::APP_PALETTE[*index];
+                    let color = *color;
                     let faded = shown_highlight.is_some_and(|key| key != app.key);
                     let item = widgets::legend_item(
                         ui,
@@ -570,6 +709,17 @@ impl Dashboard {
     }
 }
 
+/// The zoom that frames a session's span in the lane: a custom span, from the preset the lane
+/// would reset to.
+fn session_zoom(span: (i64, i64), vm: &DayVm, view: &View) -> DayZoom {
+    let preset = if view.zoomed() {
+        view.zoom_base
+    } else {
+        view.zoom
+    };
+    zoom_for(session_window(span, vm.day), vm, preset)
+}
+
 #[cfg(test)]
 fn example_app_names() -> HashMap<&'static str, &'static str> {
     [
@@ -600,6 +750,7 @@ mod tests {
             focused_ms: 0,
             unknown_ms: 0,
             gaps_ms: 0,
+            mostly: None,
             foreground: Vec::new(),
             apps: Vec::new(),
         }
@@ -620,6 +771,7 @@ mod tests {
             focused_ms: 0,
             unknown_ms: 0,
             gaps_ms: 0,
+            mostly: None,
             foreground: spans
                 .iter()
                 .map(|&(from, to)| BlockVm {
@@ -802,6 +954,7 @@ mod tests {
             focused_ms: 0,
             unknown_ms: 0,
             gaps_ms: 0,
+            mostly: None,
             foreground: Vec::new(),
             apps: Vec::new(),
         };
@@ -1098,54 +1251,49 @@ mod tests {
         DayApp {
             key: key.into(),
             name: name.into(),
+            category: Category::Other,
             focused_ms: focused_min * MINUTE,
             running_ms: focused_min * MINUTE,
         }
     }
 
     #[test]
-    fn app_colors_take_the_five_most_focused_apps_in_rank_order() {
-        let apps = vec![
-            day_app("mail", "Mail", 10),
+    fn app_slots_stay_with_an_app_across_days_and_run_out_to_grey() {
+        let mut assigned = std::collections::BTreeMap::new();
+        let first_day = vec![
             day_app("steam", "Steam", 50),
-            day_app("notes", "Notes", 0),
             day_app("code", "Code", 40),
-            day_app("spotify", "Spotify", 30),
-            day_app("brave", "Brave", 40),
-            day_app("vesktop", "Vesktop", 20),
+            day_app("notes", "Notes", 0),
         ];
-        let colors = app_colors(&apps);
-        let ranks = |key: &str| colors.get(key).copied();
-        assert_eq!(ranks("steam"), Some(0), "most focused first");
+        assign_app_slots(&mut assigned, &first_day);
+        assert_eq!(assigned.get("steam"), Some(&0), "first seen, first slot");
+        assert_eq!(assigned.get("code"), Some(&1));
         assert_eq!(
-            ranks("brave"),
-            Some(1),
-            "a tie goes to the name that sorts first"
+            assigned.get("notes"),
+            None,
+            "an app never in front gets none"
         );
-        assert_eq!(ranks("code"), Some(2));
-        assert_eq!(ranks("spotify"), Some(3));
-        assert_eq!(ranks("vesktop"), Some(4));
-        assert_eq!(ranks("mail"), None, "the sixth app is grey");
-        assert_eq!(ranks("notes"), None, "an app never in front has no color");
-        assert_eq!(colors.len(), 5);
-        assert_eq!(other_focus_ms(&apps, &colors), 10 * MINUTE);
-    }
-
-    #[test]
-    fn app_colors_do_not_depend_on_input_order() {
-        let apps = vec![
-            day_app("a", "Alpha", 20),
-            day_app("b", "Beta", 20),
-            day_app("c", "Gamma", 5),
+        // The next day ranks them the other way round and adds more apps than slots remain.
+        let next_day = vec![
+            day_app("code", "Code", 90),
+            day_app("mail", "Mail", 30),
+            day_app("steam", "Steam", 20),
+            day_app("brave", "Brave", 20),
+            day_app("vesktop", "Vesktop", 10),
+            day_app("spotify", "Spotify", 5),
         ];
-        let mut reversed = apps
-            .iter()
-            .map(|app| day_app(&app.key, &app.name, app.focused_ms / MINUTE))
-            .collect::<Vec<_>>();
-        reversed.reverse();
-        assert_eq!(app_colors(&apps), app_colors(&reversed));
-        assert_eq!(app_colors(&apps)["a"], 0);
-        assert_eq!(app_colors(&apps)["b"], 1);
+        assign_app_slots(&mut assigned, &next_day);
+        assert_eq!(assigned.get("steam"), Some(&0), "slots never move");
+        assert_eq!(assigned.get("code"), Some(&1));
+        assert_eq!(assigned.get("mail"), Some(&2));
+        assert_eq!(
+            assigned.get("brave"),
+            Some(&3),
+            "a tie goes to the name first"
+        );
+        assert_eq!(assigned.get("vesktop"), Some(&4));
+        assert_eq!(assigned.get("spotify"), None, "beyond the palette is grey");
+        assert_eq!(assigned.len(), Tokens::APP_PALETTE.len());
     }
 
     #[test]
@@ -1157,6 +1305,7 @@ mod tests {
             focused_ms: 0,
             unknown_ms: 0,
             gaps_ms: 0,
+            mostly: None,
             foreground: Vec::new(),
             apps: vec![day_app("steam", "Steam", 60), day_app("brave", "Brave", 0)],
         };

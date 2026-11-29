@@ -7,7 +7,7 @@ use std::process::Command;
 use chrono::Weekday;
 use eframe::egui::{self, Align, Layout, Rect, Ui, vec2};
 use egui_phosphor::regular as icons;
-use tempora::model::{AppIdentity, CaptureMode, ControlRequest, Settings, database_path};
+use tempora::model::{AppIdentity, CaptureMode, Category, ControlRequest, Settings, database_path};
 
 use super::Popup;
 use crate::dashboard::nav::Page;
@@ -15,8 +15,9 @@ use crate::dashboard::theme::{ThemeChoice, ThemeColors, Tokens};
 use crate::dashboard::widgets::{self, Button, ButtonKind, StatusKind};
 use crate::dashboard::{APP_NAME, Dashboard, Job, format};
 
-const SECTIONS: [&str; 5] = [
+const SECTIONS: [&str; 6] = [
     "General",
+    "Appearance",
     "Capture",
     "Apps & exclusions",
     "Data & backup",
@@ -117,6 +118,7 @@ impl Dashboard {
             let mut rects = Vec::new();
             ui.spacing_mut().item_spacing.y = Tokens::GRID_GAP;
             rects.push(this.general_card(ui, online));
+            rects.push(this.appearance_card(ui));
             rects.push(this.capture_card(ui, online));
             rects.push(this.apps_card(ui, online));
             rects.push(this.data_card(ui, online));
@@ -192,7 +194,6 @@ impl Dashboard {
             if changed {
                 self.save_settings(|settings| settings.launch_at_sign_in = sign_in);
             }
-            self.theme_settings(ui);
             let mut week = self.prefs.week_start;
             let changed = widgets::setting_row(
                 ui,
@@ -217,13 +218,23 @@ impl Dashboard {
         } else {
             THEME_DETAIL
         };
+        let mut edit = false;
         let reset = widgets::setting_row(ui, "Theme", detail, |ui| {
-            editing
-                && ui
-                    .add(Button::new("Reset", ButtonKind::Ghost).small())
-                    .on_hover_text("Reset the custom colors to Dark's")
-                    .clicked()
+            if !editing {
+                return false;
+            }
+            // Tight, so Reset reads as belonging to Edit colors….
+            ui.spacing_mut().item_spacing.x = 4.0;
+            edit = ui
+                .add(Button::new("Edit colors…", ButtonKind::Secondary).small())
+                .clicked();
+            ui.add(Button::new("Reset", ButtonKind::Ghost).small())
+                .on_hover_text("Reset the custom colors to Dark's")
+                .clicked()
         });
+        if edit {
+            self.open_colors(crate::dashboard::dialogs::ColorSet::Theme);
+        }
         let custom = self.prefs.custom_colors(ui.ctx());
         let (mut chosen, mut copied) = (None, None);
         ui.horizontal_wrapped(|ui| {
@@ -268,9 +279,6 @@ impl Dashboard {
             self.prefs.choose_theme(ui.ctx(), choice);
         }
         if self.prefs.appearance != ThemeChoice::Custom {
-            if matches!(self.popup, Some(Popup::Color(_))) {
-                self.popup = None;
-            }
             return;
         }
         let colors = self.prefs.custom_theme.get_or_insert(ThemeColors::DEFAULT);
@@ -282,23 +290,69 @@ impl Dashboard {
             *colors = ThemeColors::DEFAULT;
             changed = true;
         }
-        for (title, detail, rgba) in colors.fields() {
-            let open = matches!(self.popup, Some(Popup::Color(name)) if name == title);
-            let field = widgets::setting_row(ui, title, detail, |ui| {
-                widgets::color_field(
-                    ui,
-                    egui::Id::new(("custom-theme", title)),
-                    title,
-                    rgba,
-                    open,
-                )
-            });
-            changed |= field.changed;
-            if field.open != open {
-                self.popup = field.open.then_some(Popup::Color(title));
-            }
-        }
         if changed {
+            self.prefs.apply(ui.ctx());
+        }
+    }
+
+    /// The theme, with the custom theme's colors nested under it while Custom is chosen, and
+    /// the category colors, which apply to every theme.
+    fn appearance_card(&mut self, ui: &mut Ui) -> Rect {
+        widgets::card(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 14.0;
+            widgets::section_header(ui, "Appearance", None, |_| {});
+            self.theme_settings(ui);
+            self.category_colors(ui);
+        })
+        .response
+        .rect
+    }
+
+    /// The category colors at a glance, edited in their own dialog.
+    fn category_colors(&mut self, ui: &mut Ui) {
+        let customized = !self.prefs.category_colors.is_empty();
+        let colors = Tokens::get(ui);
+        let (edit, reset) = widgets::setting_row(
+            ui,
+            "Category colors",
+            "Used for categories in charts, tags and app icons, in every theme.",
+            |ui| {
+                // Tight, so Reset reads as belonging to Edit….
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let edit = ui
+                    .add(Button::new("Edit…", ButtonKind::Secondary).small())
+                    .clicked();
+                let reset = customized
+                    && ui
+                        .add(Button::new("Reset", ButtonKind::Ghost).small())
+                        .on_hover_text("Back to the theme's colors")
+                        .clicked();
+                ui.add_space(10.0);
+                // A strip of the current colors, in category order.
+                const SIZE: f32 = 14.0;
+                const GAP: f32 = 4.0;
+                let count = Category::ALL.len() as f32;
+                let (strip, _) = ui.allocate_exact_size(
+                    vec2(count * SIZE + (count - 1.0) * GAP, SIZE),
+                    egui::Sense::hover(),
+                );
+                for (index, category) in Category::ALL.iter().enumerate() {
+                    let at = strip.left() + index as f32 * (SIZE + GAP);
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(egui::pos2(at, strip.top()), vec2(SIZE, SIZE)),
+                        3,
+                        colors.category(*category),
+                    );
+                }
+                (edit, reset)
+            },
+        );
+        if edit {
+            self.open_colors(crate::dashboard::dialogs::ColorSet::Categories);
+        }
+        if reset {
+            self.prefs.category_colors.clear();
             self.prefs.apply(ui.ctx());
         }
     }
