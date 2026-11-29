@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use chrono::{Days, NaiveDate};
 use chrono_tz::Tz;
+use tempora::model::Category;
 use tempora::storage::{Report, TimelineKind};
 
 use crate::dashboard::format;
@@ -73,6 +74,7 @@ impl BlockVm {
 pub(in crate::dashboard) struct DayApp {
     pub key: String,
     pub name: String,
+    pub category: Category,
     pub focused_ms: i64,
     pub running_ms: i64,
 }
@@ -85,9 +87,24 @@ pub(in crate::dashboard) struct DayVm {
     pub focused_ms: i64,
     pub unknown_ms: i64,
     pub gaps_ms: i64,
+    /// The category with the most focused time, and that time.
+    pub mostly: Option<(Category, i64)>,
     pub foreground: Vec<BlockVm>,
     /// Apps active this day, most focused first; apps never in front come last.
     pub apps: Vec<DayApp>,
+}
+
+impl DayVm {
+    /// From the first app or desktop in front to the last.
+    pub(in crate::dashboard) fn active(&self) -> Option<(i64, i64)> {
+        let mut focus = self
+            .foreground
+            .iter()
+            .filter(|block| matches!(block.kind, BlockKind::App | BlockKind::Desktop));
+        let first = focus.next()?;
+        let last = focus.next_back().unwrap_or(first);
+        Some((first.start_ms, last.end_ms))
+    }
 }
 
 pub(super) fn names(report: &Report) -> HashMap<&str, &str> {
@@ -151,6 +168,7 @@ pub(in crate::dashboard) fn day_vm(report: &Report, date: NaiveDate, zone: Tz) -
         .map(|app| DayApp {
             key: app.key.clone(),
             name: app.name.clone(),
+            category: app.category,
             focused_ms: app.totals.focused_ms,
             running_ms: app.totals.running_ms,
         })
@@ -173,6 +191,14 @@ pub(in crate::dashboard) fn day_vm(report: &Report, date: NaiveDate, zone: Tz) -
             .sum(),
         unknown_ms,
         gaps_ms,
+        mostly: report
+            .categories
+            .iter()
+            .filter(|row| row.totals.focused_ms > 0)
+            // `max_by_key` keeps the last of equals; reversed, that is the first listed.
+            .rev()
+            .max_by_key(|row| row.totals.focused_ms)
+            .map(|row| (row.category, row.totals.focused_ms)),
         foreground,
         apps,
     }
@@ -268,26 +294,38 @@ pub(super) fn sliver_run<'a>(blocks: &[&'a BlockVm]) -> SliverRun<'a> {
     }
 }
 
-/// The five apps with the most focused time this day get a palette color each, by rank. Ties
-/// go to the name that sorts first. Apps never in front get none.
-pub(super) fn app_colors(apps: &[DayApp]) -> HashMap<String, usize> {
-    let mut ranked: Vec<&DayApp> = apps.iter().filter(|app| app.focused_ms > 0).collect();
-    ranked.sort_by(|a, b| {
+/// Gives each app first seen in front a palette slot of its own, kept from then on. Slots go
+/// out in order while free ones remain; apps seen the same day are taken most focused first,
+/// ties by name. Once the palette is used up, new apps get none and stay grey.
+pub(in crate::dashboard) fn assign_app_slots(
+    assigned: &mut std::collections::BTreeMap<String, usize>,
+    apps: &[DayApp],
+) {
+    let mut new: Vec<&DayApp> = apps
+        .iter()
+        .filter(|app| app.focused_ms > 0 && !assigned.contains_key(&app.key))
+        .collect();
+    new.sort_by(|a, b| {
         b.focused_ms
             .cmp(&a.focused_ms)
             .then_with(|| a.name.cmp(&b.name))
             .then_with(|| a.key.cmp(&b.key))
     });
-    ranked
-        .into_iter()
-        .take(Tokens::APP_PALETTE.len())
-        .enumerate()
-        .map(|(index, app)| (app.key.clone(), index))
-        .collect()
+    for app in new {
+        let Some(slot) =
+            (0..Tokens::APP_PALETTE.len()).find(|slot| !assigned.values().any(|used| used == slot))
+        else {
+            return;
+        };
+        assigned.insert(app.key.clone(), slot);
+    }
 }
 
 /// Focused time of the apps outside the palette.
-pub(super) fn other_focus_ms(apps: &[DayApp], palette: &HashMap<String, usize>) -> i64 {
+pub(super) fn other_focus_ms(
+    apps: &[DayApp],
+    palette: &HashMap<String, eframe::egui::Color32>,
+) -> i64 {
     apps.iter()
         .filter(|app| !palette.contains_key(&app.key))
         .map(|app| app.focused_ms)
@@ -348,6 +386,14 @@ pub(super) fn fit(start: i64, span: i64, day: (i64, i64)) -> (i64, i64) {
     let span = span.clamp(MIN_ZOOM.min(length), length);
     let start = start.clamp(day.0, day.1 - span);
     (start, start + span)
+}
+
+/// The lane window that frames a session: its span with a tenth of it either side, centered
+/// and widened to the narrowest zoom when shorter, and kept inside the day.
+pub(super) fn session_window(span: (i64, i64), day: (i64, i64)) -> (i64, i64) {
+    let length = (span.1 - span.0).max(0);
+    let framed = (length + length / 5).max(MIN_ZOOM);
+    fit(span.0 - (framed - length) / 2, framed, day)
 }
 
 /// `window` zoomed by `factor` (above 1 zooms in) so that `pivot` stays at lane position `at`.

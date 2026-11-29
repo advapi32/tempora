@@ -229,14 +229,12 @@ fn control(ui: &mut Ui, label: &str, spec: Control) -> Response {
             };
             (fill, fill)
         }
+        // Destructive actions are red text on a faint red fill: clearly dangerous, without
+        // shouting over the rest of the page.
         ButtonKind::Danger => {
-            foreground = Color32::WHITE;
-            let fill = if active {
-                Tokens::DANGER_HOVER
-            } else {
-                Tokens::DANGER
-            };
-            (fill, fill)
+            foreground = colors.bad;
+            let fill = colors.bad.gamma_multiply(if active { 0.22 } else { 0.14 });
+            (fill, Color32::TRANSPARENT)
         }
         _ if spec.selected == Some(true) && spec.selected_shadow => {
             let border = if spec.outlined {
@@ -717,7 +715,7 @@ fn group_frame(colors: &Tokens, padding: i8, radius: u8) -> Frame {
     Frame::new()
         .inner_margin(padding + 1)
         .corner_radius(radius)
-        .fill(colors.muted)
+        .fill(colors.track)
 }
 
 #[cfg_attr(not(debug_assertions), allow(dead_code))] // Shown in the debug-only gallery.
@@ -753,7 +751,7 @@ pub(in crate::dashboard) fn switch(ui: &mut Ui, label: &str, value: &mut bool) -
         .widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), *value, label));
     let track = Rect::from_min_size(rect.min, vec2(36.0, 20.0));
     let t = ui.ctx().animate_bool(response.id, *value);
-    let fill = colors.muted.lerp_to_gamma(colors.primary, t);
+    let fill = colors.track.lerp_to_gamma(colors.primary, t);
     let knob = colors.fg_subtle.lerp_to_gamma(colors.primary_fg, t);
     ui.painter().rect(
         track,

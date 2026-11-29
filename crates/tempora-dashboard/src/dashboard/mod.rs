@@ -15,7 +15,7 @@ mod widgets;
 pub(super) mod window_geometry;
 mod worker;
 
-use std::collections::{HashMap, HashSet, hash_map::RandomState};
+use std::collections::{HashMap, HashSet, VecDeque, hash_map::RandomState};
 use std::hash::BuildHasher;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -167,8 +167,16 @@ pub(super) struct Dashboard {
     settings_dirty: bool,
     recorder_error: Option<tempora::pipe::RequestError>,
     toast: Option<Toast>,
-    /// Corrections made by this dashboard. Older recorders support one legacy undo (None).
-    undo_stack: Vec<Option<u64>>,
+    /// Corrections made by this dashboard, each with the batch it came in, so one Undo takes
+    /// back a whole batch. Older recorders support one legacy undo (None).
+    undo_stack: Vec<(Option<u64>, u64)>,
+    /// The batch of control requests going out now, and those still waiting to go.
+    batch: u64,
+    queue: VecDeque<ControlRequest>,
+    /// What a batch's toast says once its last request is done.
+    batch_toast: Option<String>,
+    /// The apps ticked in the Library, in the order they were ticked.
+    selection: Vec<String>,
     pending: bool,
     status_pending: bool,
     /// Status requests that failed in a row while the recorder was last known online.
@@ -245,6 +253,10 @@ impl Dashboard {
             recorder_error: None,
             toast: None,
             undo_stack: Vec::new(),
+            batch: 0,
+            queue: VecDeque::new(),
+            batch_toast: None,
+            selection: Vec::new(),
             pending: false,
             status_pending: false,
             status_failures: 0,
@@ -398,6 +410,24 @@ impl Dashboard {
     }
 
     fn action(&mut self, command: ControlRequest, success: &'static str) {
+        self.batch += 1;
+        self.send_control(command, success);
+    }
+
+    /// Sends `commands` one after another as one batch: one toast, `toast`, at the end, and
+    /// one Undo for all of them.
+    fn run_batch(&mut self, commands: Vec<ControlRequest>, toast: String) {
+        let mut commands = VecDeque::from(commands);
+        let Some(first) = commands.pop_front() else {
+            return;
+        };
+        self.batch += 1;
+        self.queue = commands;
+        self.batch_toast = Some(toast);
+        self.send_control(first, "Done");
+    }
+
+    fn send_control(&mut self, command: ControlRequest, success: &'static str) {
         if matches!(command, ControlRequest::DeleteHistory { .. }) {
             self.undo_stack.clear();
         }
@@ -427,13 +457,24 @@ impl Dashboard {
         if !self.recorder_online() || self.pending {
             return;
         }
-        let command = match self.undo_stack.last() {
-            Some(Some(token)) => ControlRequest::UndoTrackedCorrection { token: *token },
-            Some(None) => ControlRequest::UndoCorrection,
-            None => return,
+        let Some(&(token, batch)) = self.undo_stack.last() else {
+            return;
         };
         self.toast = None;
-        self.action(command, "Change undone");
+        if token.is_none() {
+            self.action(ControlRequest::UndoCorrection, "Change undone");
+            return;
+        }
+        // The whole batch on top of the stack, newest first.
+        let undos = self
+            .undo_stack
+            .iter()
+            .rev()
+            .take_while(|(token, of)| *of == batch && token.is_some())
+            .filter_map(|(token, _)| *token)
+            .map(|token| ControlRequest::UndoTrackedCorrection { token })
+            .collect();
+        self.run_batch(undos, "Change undone".to_owned());
     }
 
     fn receive(&mut self, ctx: &egui::Context) {
@@ -505,28 +546,41 @@ impl Dashboard {
                     self.pending = false;
                     match result {
                         Ok(message) => {
-                            let undo = match kind {
+                            match kind {
                                 ControlKind::Correction(token) => {
                                     if token.is_none() {
                                         self.undo_stack.clear();
                                     }
-                                    self.undo_stack.push(token);
-                                    Some("Undo")
+                                    self.undo_stack.push((token, self.batch));
                                 }
-                                // Nothing was recorded, so the undo stack stays as it is.
-                                ControlKind::Unchanged => None,
                                 ControlKind::Undo => {
                                     self.undo_stack.pop();
+                                }
+                                ControlKind::Settings => self.settings_dirty = false,
+                                // Nothing was recorded, so the undo stack stays as it is.
+                                ControlKind::Unchanged | ControlKind::Other => {}
+                            }
+                            // The rest of a batch goes out one at a time; its toast waits
+                            // for the last.
+                            if let Some(next) = self.queue.pop_front() {
+                                self.send_control(next, message);
+                                continue;
+                            }
+                            let undo = match kind {
+                                ControlKind::Undo => {
                                     (!self.undo_stack.is_empty()).then_some("Undo previous")
                                 }
-                                ControlKind::Settings => {
-                                    self.settings_dirty = false;
-                                    None
+                                _ if self
+                                    .undo_stack
+                                    .last()
+                                    .is_some_and(|(_, batch)| *batch == self.batch) =>
+                                {
+                                    Some("Undo")
                                 }
-                                ControlKind::Other => None,
+                                _ => None,
                             };
                             self.toast = Some(Toast {
-                                message: message.into(),
+                                message: self.batch_toast.take().unwrap_or_else(|| message.into()),
                                 error: false,
                                 undo,
                                 shown: Instant::now(),
@@ -538,6 +592,8 @@ impl Dashboard {
                             self.refresh();
                         }
                         Err(error) => {
+                            self.queue.clear();
+                            self.batch_toast = None;
                             if kind == ControlKind::Undo {
                                 self.undo_stack.clear();
                             }

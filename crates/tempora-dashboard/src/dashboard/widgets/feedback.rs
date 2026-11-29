@@ -205,33 +205,34 @@ pub(in crate::dashboard) fn toast_body(
         (icons::CHECK_CIRCLE, colors.ok)
     };
     let undo_button = undo.map(|label| Button {
-        size: ButtonSize::Small,
+        size: ButtonSize::Segment,
         ..Button::new(label, ButtonKind::Secondary)
     });
     let close_button = Button {
-        size: ButtonSize::Small,
+        size: ButtonSize::Segment,
         icon: Some(icons::X),
         ..Button::new("Dismiss", ButtonKind::GhostIcon)
     };
-    surface(colors.popover, colors.border, Tokens::POPOVER_RADIUS, 12)
+    // Compact: a single line of text between small controls.
+    surface(colors.popover, colors.border, Tokens::POPOVER_RADIUS, 6)
         .inner_margin(egui::Margin {
-            left: 16,
-            right: 12,
-            top: 12,
-            bottom: 12,
+            left: 12,
+            right: 6,
+            top: 6,
+            bottom: 6,
         })
         .shadow(colors.shadow)
         .show(ui, |ui| {
-            // The mockup's toast spaces icon, message and actions 14 apart.
-            let gap = 14.0;
+            let gap = 10.0;
             let actions_width = close_button.width(ui)
                 + gap
                 + undo_button
                     .as_ref()
                     .map_or(0.0, |button| button.width(ui) + gap);
-            let icon_width = Tokens::ICON_SIZE + gap;
-            let max_text_width =
-                (ui.available_width() - icon_width - actions_width).clamp(0.0, 250.0);
+            let icon_width = 14.0 + gap;
+            // A fixed measure, not the area's width: the area keeps the size of the toast
+            // before, and one that gained an Undo button would squeeze its text to a sliver.
+            let max_text_width = 280.0;
             let text = wrapped(
                 ui,
                 message,
@@ -247,7 +248,7 @@ pub(in crate::dashboard) fn toast_body(
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     ui.spacing_mut().item_spacing.x = gap;
-                    glyph(ui, icon, Tokens::ICON_SIZE, color);
+                    glyph(ui, icon, 14.0, color);
                     ui.label(text).on_hover_text(message);
                     let undo = undo_button.is_some_and(|button| ui.add(button).clicked());
                     let close = ui.add(close_button).clicked();

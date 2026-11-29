@@ -391,7 +391,7 @@ impl Dashboard {
                     if ui
                         .add_enabled(
                             online,
-                            Button::new("Group with…", ButtonKind::Secondary)
+                            Button::new("Select to group…", ButtonKind::Secondary)
                                 .with_icon(icons::STACK),
                         )
                         .clicked()

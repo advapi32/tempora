@@ -119,8 +119,8 @@ fn swatch(painter: &Painter, rect: Rect, rgba: [u8; 4], border: Color32) {
     if rgba[3] < 255 {
         checker(painter, rect);
     }
-    painter.rect_filled(rect, 0, color(rgba));
-    painter.rect_stroke(rect, 0, Stroke::new(1.0, border), StrokeKind::Inside);
+    painter.rect_filled(rect, 3, color(rgba));
+    painter.rect_stroke(rect, 3, Stroke::new(1.0, border), StrokeKind::Inside);
 }
 
 /// The picker's hue, saturation and brightness for `rgba`. They come from the color channels
@@ -185,12 +185,84 @@ pub(in crate::dashboard) fn color_field(
         colors.fg,
     );
     focus_ring(ui, &response, Tokens::CONTROL_RADIUS);
+    picker_popover(ui, id, &response, Align::Max, rgba, open)
+}
 
-    let mut open = open ^ response.clicked();
+/// A chip of `width` showing a color's swatch and its name, for grids of colors. Clicking it
+/// opens the same picker as `color_field`; hovering it shows `hint` and the hex value.
+pub(in crate::dashboard) fn color_chip(
+    ui: &mut Ui,
+    id: Id,
+    label: &str,
+    hint: &str,
+    rgba: &mut [u8; 4],
+    open: bool,
+    width: f32,
+) -> ColorFieldOutput {
+    let colors = Tokens::get(ui);
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(width, Tokens::SMALL_HEIGHT), Sense::click());
+    let hex = format_hex(*rgba);
+    response.widget_info(|| {
+        WidgetInfo::labeled(
+            WidgetType::Button,
+            ui.is_enabled(),
+            format!("{label}, {hex}"),
+        )
+    });
+    let response = response.on_hover_text(if hint.is_empty() {
+        hex.clone()
+    } else {
+        format!("{hint} {hex}")
+    });
+    let fill = if response.hovered() || open {
+        colors.control_hover
+    } else {
+        colors.control
+    };
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        Tokens::CONTROL_RADIUS,
+        fill,
+        Stroke::new(1.0, colors.border),
+        StrokeKind::Inside,
+    );
+    let swatch_rect =
+        Rect::from_center_size(pos2(rect.left() + 17.0, rect.center().y), vec2(14.0, 14.0));
+    swatch(painter, swatch_rect, *rgba, colors.border);
+    let left = swatch_rect.right() + Tokens::CONTROL_GAP;
+    let mut job = eframe::egui::text::LayoutJob::simple_singleline(
+        label.to_owned(),
+        eframe::egui::FontId::proportional(Tokens::SECONDARY),
+        colors.fg,
+    );
+    job.wrap.max_width = (rect.right() - 10.0 - left).max(0.0);
+    job.wrap.max_rows = 1;
+    let text = painter.layout_job(job);
+    painter.galley(
+        pos2(left, rect.center().y - text.size().y / 2.0),
+        text,
+        colors.fg,
+    );
+    focus_ring(ui, &response, Tokens::CONTROL_RADIUS);
+    picker_popover(ui, id, &response, Align::Min, rgba, open)
+}
+
+/// Toggles the picker on a click of its field and shows it under the field while open.
+fn picker_popover(
+    ui: &Ui,
+    id: Id,
+    field: &Response,
+    align: Align,
+    rgba: &mut [u8; 4],
+    open: bool,
+) -> ColorFieldOutput {
+    let mut open = open ^ field.clicked();
     let mut changed = false;
     if open {
         let ctx = ui.ctx().clone();
-        let output = anchored_popover(&ctx, id.with("popover"), rect, Align::Max, |ui| {
+        let output = anchored_popover(&ctx, id.with("popover"), field.rect, align, |ui| {
             picker(ui, id, rgba)
         });
         changed = output.inner;
@@ -481,6 +553,47 @@ fn paint_preview(painter: &Painter, preview: Rect, theme: &ThemeColors) {
         theme.secondary_text,
     );
     bar(card.top() + 32.0, 26.0, 9.0, theme.accent);
+}
+
+/// Equal-width color chips in rows, so they line up in columns. `open` is the title whose
+/// picker is open; returns the titles whose colors changed.
+pub(in crate::dashboard) fn color_grid(
+    ui: &mut Ui,
+    open: &mut Option<&'static str>,
+    prefix: &str,
+    items: Vec<(&'static str, &'static str, &mut [u8; 4])>,
+) -> Vec<&'static str> {
+    const MIN_CHIP: f32 = 150.0;
+    let gap = Tokens::CONTROL_GAP;
+    let width = ui.available_width();
+    let columns = (((width + gap) / (MIN_CHIP + gap)).floor() as usize).clamp(1, 5);
+    let chip = ((width - gap * (columns - 1) as f32) / columns as f32).floor();
+    let mut changed = Vec::new();
+    let mut items = items.into_iter().peekable();
+    while items.peek().is_some() {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (title, hint, rgba) in items.by_ref().take(columns) {
+                let was_open = *open == Some(title);
+                let field = color_chip(
+                    ui,
+                    Id::new((prefix, title)),
+                    title,
+                    hint,
+                    rgba,
+                    was_open,
+                    chip,
+                );
+                if field.changed {
+                    changed.push(title);
+                }
+                if field.open != was_open {
+                    *open = field.open.then_some(title);
+                }
+            }
+        });
+    }
+    changed
 }
 
 #[cfg(test)]

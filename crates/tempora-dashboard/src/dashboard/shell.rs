@@ -67,13 +67,20 @@ impl Dashboard {
                     }),
             )
             .show(root, |ui| {
+                // Every day of the Timeline is one page here: stepping from day to day keeps
+                // the scroll state and widget ids, so the page doesn't fade in again and its
+                // animations carry over (the lane glides) instead of restarting.
+                let page_key = match self.nav.page() {
+                    Page::Day(_) => None,
+                    page => Some(page.clone()),
+                };
                 // The scroll area spans the window so its bar sits at the window edge.
                 let area = egui::ScrollArea::vertical()
                     .scroll_bar_visibility(
                         egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
                     )
                     .auto_shrink([false, false])
-                    .id_salt(self.nav.page());
+                    .id_salt(&page_key);
                 // The bar keeps clear of the window's resize edge.
                 ui.spacing_mut().scroll.bar_outer_margin = RESIZE_EDGE;
                 widgets::scroll(ui, area, |ui| {
@@ -100,10 +107,10 @@ impl Dashboard {
                                     self.recorder_banner(ui);
                                     self.first_run_page(ui, wide);
                                 } else {
-                                    // Each page, and each day on the Day page, fades in.
+                                    // Each page fades in; stepping between days does not.
                                     let fade = widgets::motion::tween(
                                         ctx,
-                                        egui::Id::new(("page-fade", self.nav.page())),
+                                        egui::Id::new(("page-fade", &page_key)),
                                         1.0,
                                         widgets::motion::Ease {
                                             enter: widgets::motion::PAGE,
@@ -165,12 +172,12 @@ impl Dashboard {
         let page = self.nav.page().clone();
         let items = [
             ("Overview", icons::CHART_BAR, page == Page::Overview),
+            ("Timeline", icons::ROWS, matches!(page, Page::Day(_))),
             (
                 "Library",
                 icons::SQUARES_FOUR,
                 matches!(page, Page::Library | Page::App(_)),
             ),
-            ("Timeline", icons::ROWS, matches!(page, Page::Day(_))),
         ];
         let narrow = bar.width() - f32::from(Tokens::PAGE_PADDING) * 2.0 < Tokens::WIDE_CONTENT;
         let side_padding = if narrow { 12.0 } else { 24.0 };
@@ -214,8 +221,8 @@ impl Dashboard {
                     if let Some(index) = nav.inner {
                         let page = match index {
                             0 => Page::Overview,
-                            1 => Page::Library,
-                            _ => self.timeline_page(),
+                            1 => self.timeline_page(),
+                            _ => Page::Library,
                         };
                         self.nav.section(page);
                     }

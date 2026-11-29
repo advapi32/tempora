@@ -36,7 +36,7 @@ pub(in crate::dashboard) fn card<R>(
         .show(ui, content)
 }
 
-/// Bottom padding of a titled table card (Top apps, sessions, This day).
+/// Bottom padding of a titled table card (Top apps, App detail sessions).
 pub(in crate::dashboard) const TITLED_TABLE_BOTTOM: f32 = 10.0;
 
 /// Bottom padding of a header-only table card (Library).

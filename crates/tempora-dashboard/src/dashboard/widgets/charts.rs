@@ -1391,6 +1391,22 @@ pub(in crate::dashboard) fn lane(
     response
 }
 
+/// A labelled hairline across a lane at position `at` (0..1), such as "now". `rect` is the
+/// lane's track; the label sits above it, over the axis.
+pub(in crate::dashboard) fn lane_marker(ui: &Ui, rect: Rect, at: f32, label: &str) {
+    if !(0.0..=1.0).contains(&at) {
+        return;
+    }
+    let colors = Tokens::get(ui);
+    let x = snap(ui, rect.left() + rect.width() * at);
+    ui.painter().vline(
+        x,
+        (rect.top() - 4.0)..=(rect.bottom() + 4.0),
+        Stroke::new(1.5, colors.fg),
+    );
+    chart_pill(ui, pos2(x, rect.top() - 4.0), rect, label);
+}
+
 /// Daily activity heat strip: weeks as columns, weekdays as rows, the most recent weeks
 /// that fit. The weeks fade in from the left; each day shows its date and time on hover.
 /// The summary is its accessible name.
