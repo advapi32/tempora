@@ -28,3 +28,6 @@ $RECYCLE.BIN/
 
 # Working folder for rebuilding the WinGet catalog (scripts/catalog)
 /winget-catalog/
+
+# README screenshot tooling: sample history, captures and the preferences set aside
+/screenshots/
