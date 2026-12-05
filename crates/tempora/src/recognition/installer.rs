@@ -5,10 +5,9 @@ use std::path::Path;
 #[cfg(any(windows, test))]
 mod image;
 
-/// The temporary Setup/Uninstall engine identifies itself this way even if the
-/// downloaded bootstrapper was renamed.
-fn description(name: &str) -> bool {
-    name.trim().eq_ignore_ascii_case("Setup/Uninstall")
+/// Inno Setup's temporary setup and uninstall engine uses this description.
+fn is_inno_engine_description(description: &str) -> bool {
+    description.trim().eq_ignore_ascii_case("Setup/Uninstall")
 }
 
 /// A filename can corroborate metadata or a launcher header.
@@ -43,11 +42,14 @@ fn metadata_role(text: &str) -> bool {
     lower.split_whitespace().next_back().is_some_and(role) || lower.ends_with("setup wizard")
 }
 
+/// Identifies dedicated installer engines from their file format or version metadata.
+/// A setup filename and setup metadata can also corroborate each other. An ordinary NSIS
+/// launcher needs one of those clues because NSIS also builds portable launchers.
 pub(super) fn matches(path: &Path, version: Option<&VersionInfo>) -> bool {
     let file_description = version
         .and_then(|v| v.description.as_deref())
         .unwrap_or_default();
-    if description(file_description) {
+    if is_inno_engine_description(file_description) {
         return true;
     }
     let product = version
@@ -86,18 +88,6 @@ pub(super) fn matches(path: &Path, version: Option<&VersionInfo>) -> bool {
     false
 }
 
-/// The recorded name was derived from metadata or fell back to the executable stem.
-/// A file at this path today may belong to a different app.
-pub(crate) fn stored(path: &str, name: &str) -> bool {
-    let file = path.rsplit(['/', '\\']).next().unwrap_or_default();
-    let file = file.to_ascii_lowercase();
-    let Some(stem) = file.strip_suffix(".exe") else {
-        return description(name);
-    };
-    description(name)
-        || (setup_filename(stem) && metadata_role(name) && !name.trim().eq_ignore_ascii_case(stem))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,19 +109,6 @@ mod tests {
             Some(&ordinary)
         ));
         assert!(!matches(Path::new("Display Setup-x64.exe"), None));
-    }
-
-    #[test]
-    fn recorded_filename_needs_a_distinct_installer_name() {
-        let path = r"D:\Packages\Display Setup-x64.exe";
-        assert!(stored(path, "Display Setup Wizard"));
-        assert!(!stored(path, "Display Setup-x64"));
-        assert!(!stored(path, "Device calibration"));
-        assert!(!stored(r"D:\Packages\Setup.exe", "Setup"));
-        assert!(stored(
-            r"C:\Temp\is-00001.tmp\payload.tmp",
-            "Setup/Uninstall"
-        ));
     }
 
     #[cfg(windows)]
@@ -161,7 +138,6 @@ mod tests {
                     "{directory} sample {index}"
                 );
                 assert_eq!(recognizer.is_packaged_installer(&path), expected);
-                assert!(!stored(path.to_str().unwrap(), "Fixture"));
             }
         }
     }

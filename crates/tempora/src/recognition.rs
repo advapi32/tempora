@@ -1,7 +1,7 @@
 pub mod catalog;
 mod game_store;
 mod installed;
-pub(crate) mod installer;
+mod installer;
 #[cfg(windows)]
 mod msi;
 mod names;

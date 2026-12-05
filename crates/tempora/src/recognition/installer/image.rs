@@ -20,7 +20,7 @@ fn word(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
 }
 
-fn bundle(file: &mut (impl Read + Seek), len: u64) -> io::Result<Option<Format>> {
+fn inspect_pe(file: &mut (impl Read + Seek), len: u64) -> io::Result<Option<Format>> {
     let dos = read_at::<64>(file, 0)?;
     if &dos[..2] != b"MZ" {
         return Ok(None);
@@ -86,7 +86,7 @@ pub(super) fn inspect(path: &std::path::Path) -> Option<Format> {
         return None;
     }
     let mut file = File::open(path).ok()?;
-    let format = bundle(&mut file, metadata.len()).ok().flatten();
+    let format = inspect_pe(&mut file, metadata.len()).ok().flatten();
     format.or_else(|| inno_loader(path).then_some(Format::Installer))
 }
 
@@ -140,7 +140,7 @@ mod tests {
     }
 
     fn format(bytes: &[u8]) -> Option<Format> {
-        bundle(&mut Cursor::new(bytes), bytes.len() as u64)
+        inspect_pe(&mut Cursor::new(bytes), bytes.len() as u64)
             .ok()
             .flatten()
     }
