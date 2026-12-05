@@ -27,6 +27,10 @@ pub(super) enum Popup {
     AppMenu(String, egui::Rect),
     More,
     AddApp(egui::Rect),
+    /// The custom theme's colors, under Edit colors…, with the color whose picker is open.
+    ThemeColors(Option<&'static str>),
+    /// The category colors, under their Edit…, with the color whose picker is open.
+    CategoryColors(Option<&'static str>),
 }
 
 /// A zero-size anchor at the pointer, for the app menu opened by a right-click.
@@ -1018,49 +1022,34 @@ mod render_tests {
         assert!(draft.color.is_some(), "the picker answers over the dialog");
     }
 
-    /// A category chip in the colors dialog opens its picker, and picking saves the color.
+    /// Edit… opens the category colors in a popover, not a dialog. A chip there opens its
+    /// picker, and picking keeps the color with the popover still open.
     #[test]
-    fn category_chips_open_their_picker_and_pick_a_color() {
-        use crate::dashboard::dialogs::ColorSet;
+    fn category_colors_open_in_a_popover_and_pick_a_color() {
         use tempora::model::Category;
         let ctx = Context::default();
         let mut dashboard = Dashboard::for_test(&ctx);
+        dashboard.recorder = Some(status(true));
         dashboard.nav.section(Page::Settings);
-        let run = |dashboard: &mut Dashboard, events: Vec<egui::Event>| {
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 900.0))),
-                    events,
-                    ..egui::RawInput::default()
-                },
-                |ui| {
-                    dashboard.draw_shell(ui);
-                    dashboard.draw_dialog(ui.ctx());
-                },
-            );
-            output.textures_delta.clear();
-            output
-        };
-        let click = |dashboard: &mut Dashboard, at: egui::Pos2| {
-            let button = |pressed| egui::Event::PointerButton {
-                pos: at,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
-            };
-            run(dashboard, vec![egui::Event::PointerMoved(at)]);
-            run(dashboard, vec![button(true)]);
-            run(dashboard, vec![button(false)]);
-        };
-        dashboard.open_colors(ColorSet::Categories);
-        run(&mut dashboard, vec![]);
-        run(&mut dashboard, vec![]);
-        let output = run(&mut dashboard, vec![]);
-        // The dialog's chip, not the Settings page's strip.
+        let output = pointer_frame(&ctx, &mut dashboard, vec![]);
+        // Only the category row has Edit colors… while Custom isn't the theme.
+        let edit = text_rects(&output, "Edit colors…")[0].center();
+        pointer_click(&ctx, &mut dashboard, edit, egui::PointerButton::Primary);
+        let output = pointer_frame(&ctx, &mut dashboard, vec![]);
+        assert!(dashboard.dialog.is_none(), "no modal over the page");
+        assert!(matches!(dashboard.popup, Some(Popup::CategoryColors(None))));
+        assert!(has(&output, "Category colors"), "{:?}", texts(&output));
+        // The popover's chip, not anything else on the page.
         let games = *text_rects(&output, "Games").last().unwrap();
-        click(&mut dashboard, games.center());
-        run(&mut dashboard, vec![]);
-        let output = run(&mut dashboard, vec![]);
+        assert!(games.top() > edit.y, "the popover opens under its button");
+        pointer_click(
+            &ctx,
+            &mut dashboard,
+            games.center(),
+            egui::PointerButton::Primary,
+        );
+        pointer_frame(&ctx, &mut dashboard, vec![]);
+        let output = pointer_frame(&ctx, &mut dashboard, vec![]);
         let theirs = crate::dashboard::widgets::format_hex(
             crate::dashboard::theme::Tokens::for_dark(true)
                 .category(Category::Games)
@@ -1068,9 +1057,11 @@ mod render_tests {
         );
         let hex = text_rects(&output, &theirs);
         assert!(!hex.is_empty(), "the picker opened: {:?}", texts(&output));
-        click(
+        pointer_click(
+            &ctx,
             &mut dashboard,
             pos2(hex[0].left() + 60.0, hex[0].top() - 130.0),
+            egui::PointerButton::Primary,
         );
         assert!(
             dashboard
@@ -1078,6 +1069,10 @@ mod render_tests {
                 .category_colors
                 .contains_key(&Category::Games),
             "the picked color is kept"
+        );
+        assert!(
+            matches!(dashboard.popup, Some(Popup::CategoryColors(Some("Games")))),
+            "a press in the picker keeps the popover and the picker open"
         );
     }
 
@@ -1252,13 +1247,24 @@ mod render_tests {
         dashboard.nav.section(Page::Settings);
         dashboard.prefs.choose_theme(&ctx, ThemeChoice::Midnight);
         let output = frame(&ctx, &mut dashboard, [1100.0, 2600.0]);
-        assert!(!has(&output, "Edit colors…"), "{:?}", texts(&output));
+        // Only the category row's Edit colors… until Custom is chosen.
+        assert_eq!(
+            text_rects(&output, "Edit colors…").len(),
+            1,
+            "{:?}",
+            texts(&output)
+        );
 
         dashboard.prefs.choose_theme(&ctx, ThemeChoice::Custom);
         let output = frame(&ctx, &mut dashboard, [1100.0, 2600.0]);
         for label in ["Edit colors…", "Reset"] {
             assert!(has(&output, label), "custom {label}: {:?}", texts(&output));
         }
+        assert_eq!(
+            text_rects(&output, "Edit colors…").len(),
+            2,
+            "the Theme and Category colors rows' buttons share their name"
+        );
         // The chips start from Midnight's colors; their hex shows on hover.
         let started = dashboard.prefs.custom_theme.unwrap();
         assert_eq!(started.background, [0x0b, 0x10, 0x20, 255]);
@@ -1375,7 +1381,7 @@ mod render_tests {
     }
 
     #[test]
-    fn back_closes_the_colors_dialog_before_leaving_settings() {
+    fn back_closes_the_theme_colors_before_leaving_settings() {
         use crate::dashboard::theme::ThemeChoice;
         let ctx = Context::default();
         let mut dashboard = Dashboard::for_test(&ctx);
@@ -1385,8 +1391,7 @@ mod render_tests {
         dashboard.prefs.choose_theme(&ctx, ThemeChoice::Tidepool);
         dashboard.prefs.choose_theme(&ctx, ThemeChoice::Custom);
         pointer_frame(&ctx, &mut dashboard, vec![]);
-        dashboard.open_colors(crate::dashboard::dialogs::ColorSet::Theme);
-        assert!(dashboard.dialog.is_some());
+        dashboard.popup = Some(Popup::ThemeColors(None));
 
         let back = |pressed| egui::Event::PointerButton {
             pos: pos2(5.0, 5.0),
@@ -1407,10 +1412,130 @@ mod render_tests {
         );
         output.textures_delta.clear();
         assert!(
-            dashboard.dialog.is_none(),
-            "Back closes the colors dialog first"
+            dashboard.popup.is_none(),
+            "Back closes the theme colors first"
         );
         assert_eq!(dashboard.nav.page(), &Page::Settings);
+    }
+
+    #[test]
+    fn leaving_settings_dismisses_its_color_popovers_without_a_pointer_press() {
+        use crate::dashboard::theme::ThemeChoice;
+        let ctx = Context::default();
+        let mut dashboard = Dashboard::for_test(&ctx);
+        dashboard.recorder = Some(status(true));
+        dashboard.prefs.choose_theme(&ctx, ThemeChoice::Custom);
+        for popup in [
+            Popup::ThemeColors(Some("Accent")),
+            Popup::CategoryColors(None),
+        ] {
+            dashboard.nav.section(Page::Settings);
+            dashboard.popup = Some(popup);
+            pointer_frame(&ctx, &mut dashboard, vec![]);
+            assert!(dashboard.popup.is_some());
+
+            dashboard.nav.section(Page::Library);
+            pointer_frame(&ctx, &mut dashboard, vec![]);
+            assert!(dashboard.popup.is_none());
+        }
+    }
+
+    /// Edit colors… opens the custom theme's colors in a popover, not a dialog, so the page
+    /// stays undimmed. A chip's picker opens inside it, and picking there keeps both open;
+    /// Esc then closes the picker first and the popover second.
+    #[test]
+    fn theme_colors_open_in_a_popover_that_keeps_its_picker() {
+        use crate::dashboard::theme::{ThemeChoice, ThemeColors};
+        let ctx = Context::default();
+        let mut dashboard = Dashboard::for_test(&ctx);
+        dashboard.recorder = Some(status(true));
+        dashboard.nav.section(Page::Settings);
+        dashboard.prefs.choose_theme(&ctx, ThemeChoice::Custom);
+        dashboard.prefs.custom_theme = Some(ThemeColors::DEFAULT);
+        let output = pointer_frame(&ctx, &mut dashboard, vec![]);
+        let edit = text_rects(&output, "Edit colors…")[0].center();
+        pointer_click(&ctx, &mut dashboard, edit, egui::PointerButton::Primary);
+        let output = pointer_frame(&ctx, &mut dashboard, vec![]);
+        assert!(dashboard.dialog.is_none(), "no modal over the page");
+        assert!(matches!(dashboard.popup, Some(Popup::ThemeColors(None))));
+        assert!(has(&output, "Custom theme colors"), "{:?}", texts(&output));
+        let popover_top = text_rects(&output, "Custom theme colors")[0].top();
+        assert!(popover_top > edit.y, "the popover opens under its button");
+
+        let accent = text_rects(&output, "Accent")[0].center();
+        pointer_click(&ctx, &mut dashboard, accent, egui::PointerButton::Primary);
+        pointer_frame(&ctx, &mut dashboard, vec![]);
+        let output = pointer_frame(&ctx, &mut dashboard, vec![]);
+        assert!(
+            matches!(dashboard.popup, Some(Popup::ThemeColors(Some("Accent")))),
+            "the accent picker opened"
+        );
+        let hex = crate::dashboard::widgets::format_hex(ThemeColors::DEFAULT.accent);
+        let field = *text_rects(&output, &hex)
+            .last()
+            .expect("the picker's hex field");
+        // The picker's square sits above its hex field, outside the popover.
+        pointer_click(
+            &ctx,
+            &mut dashboard,
+            pos2(field.left() + 60.0, field.top() - 130.0),
+            egui::PointerButton::Primary,
+        );
+        assert_ne!(
+            dashboard.prefs.custom_theme.map(|colors| colors.accent),
+            Some(ThemeColors::DEFAULT.accent),
+            "the picked accent applies at once"
+        );
+        assert!(
+            matches!(dashboard.popup, Some(Popup::ThemeColors(Some("Accent")))),
+            "a press in the picker keeps the popover and the picker open"
+        );
+
+        let escape = |pressed| egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        pointer_frame(&ctx, &mut dashboard, vec![escape(true), escape(false)]);
+        assert!(
+            matches!(dashboard.popup, Some(Popup::ThemeColors(None))),
+            "Esc closes the picker first"
+        );
+        pointer_frame(&ctx, &mut dashboard, vec![]);
+        pointer_frame(&ctx, &mut dashboard, vec![escape(true), escape(false)]);
+        assert!(dashboard.popup.is_none(), "then the popover");
+    }
+
+    /// Each excluded app's remove button sits at the card's right edge, whatever the length
+    /// of the app's path.
+    #[test]
+    fn excluded_apps_line_up_their_remove_buttons() {
+        let ctx = Context::default();
+        let mut dashboard = Dashboard::for_test(&ctx);
+        let mut recorder = status(true);
+        for key in [
+            r"exe:c:\a.exe",
+            r"exe:c:\programs\a much longer folder name\deeper still\b.exe",
+        ] {
+            recorder.settings.excluded.insert(key.into());
+        }
+        dashboard.settings = recorder.settings.clone();
+        dashboard.recorder = Some(recorder);
+        dashboard.nav.section(Page::Settings);
+        let output = frame(&ctx, &mut dashboard, [1100.0, 2600.0]);
+        let removes = text_rects(&output, egui_phosphor::regular::X);
+        assert_eq!(removes.len(), 2, "one remove button per app");
+        assert!(
+            (removes[0].center().x - removes[1].center().x).abs() < 0.5,
+            "remove buttons share a column: {removes:?}"
+        );
+        let add = text_rects(&output, "Add from running apps")[0];
+        assert!(
+            removes[0].right() > add.right(),
+            "remove buttons sit at the card's right edge, past the Add button's label"
+        );
     }
 
     fn pointer_frame(
@@ -1771,6 +1896,137 @@ mod render_tests {
             matches!(&dashboard.popup, Some(Popup::AppMenu(app, _)) if app == r"exe:c:\firefox.exe"),
             "a right-click on the Apps row opens its app menu"
         );
+    }
+
+    /// The Day page's cards speak the lane's color language: bars in category colors until a
+    /// row is hovered, and no "Mixed" badges.
+    #[test]
+    fn day_cards_use_category_colors() {
+        use tempora::storage::{TimelineEntry, TimelineKind};
+        let ctx = Context::default();
+        let mut dashboard = Dashboard::for_test(&ctx);
+        dashboard.recorder = Some(status(true));
+        let date = dashboard.nav.view.range.start;
+        let base = crate::dashboard::format::day_start(date, dashboard.zone) + 20 * HOUR;
+        let mut report = report(&dashboard);
+        // Game and browser taking turns: one session mixing both, and more sessions after.
+        let minute = 60_000;
+        report.timeline = (0..12)
+            .map(|step| TimelineEntry {
+                start_ms: base + step * 10 * minute,
+                end_ms: base + (step + 1) * 10 * minute,
+                kind: TimelineKind::Focus(
+                    if step % 2 == 0 {
+                        "steam:1086940"
+                    } else {
+                        r"exe:c:irefox.exe"
+                    }
+                    .into(),
+                ),
+            })
+            .collect();
+        dashboard
+            .day_report
+            .finish((date, false), Ok(Arc::new(report)));
+        dashboard.nav.drill(Page::Day(date));
+        let output = frame(&ctx, &mut dashboard, [1100.0, 1600.0]);
+        assert!(
+            !has(&output, "Mixed"),
+            "no Mixed badge: {:?}",
+            texts(&output)
+        );
+        let colors = crate::dashboard::theme::Tokens::of(&ctx);
+        let mut fills = Vec::new();
+        let mut cards = Vec::new();
+        fn collect(shape: &Shape, fills: &mut Vec<(Rect, egui::Color32)>) {
+            match shape {
+                Shape::Rect(rect) => fills.push((rect.rect, rect.fill)),
+                Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, fills)),
+                _ => {}
+            }
+        }
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut fills);
+        }
+        let apps_title = text_rects(&output, "Apps")[0];
+        let sessions_title = text_rects(&output, "Sessions")[0];
+        for (rect, fill) in &fills {
+            if *fill == colors.card
+                && [apps_title, sessions_title]
+                    .iter()
+                    .any(|title| rect.contains(title.center()) && rect.top() < title.top())
+            {
+                cards.push(*rect);
+            }
+        }
+        let card_of = |title: Rect| {
+            cards
+                .iter()
+                .filter(|card| card.contains(title.center()))
+                .min_by(|a, b| a.area().total_cmp(&b.area()))
+                .copied()
+                .expect("the title's card")
+        };
+        let apps = card_of(apps_title);
+        // In the Apps card, the bars are in the apps' category colors.
+        let games = colors.category(Category::Games);
+        let browsers = colors.category(Category::Browsers);
+        let bar_colors: Vec<egui::Color32> = fills
+            .iter()
+            .filter(|(rect, _)| apps.contains(rect.center()) && rect.height() <= 6.5)
+            .map(|(_, fill)| *fill)
+            .collect();
+        assert!(bar_colors.contains(&games), "{bar_colors:?}");
+        assert!(bar_colors.contains(&browsers), "{bar_colors:?}");
+    }
+
+    /// Beside a taller Sessions card, the Apps card lists every app instead of folding some
+    /// into "N more apps" and leaving the room empty.
+    #[test]
+    fn the_apps_card_lists_every_app_while_they_fit_beside_sessions() {
+        use tempora::storage::{TimelineEntry, TimelineKind};
+        let ctx = Context::default();
+        let mut dashboard = Dashboard::for_test(&ctx);
+        dashboard.recorder = Some(status(true));
+        let date = dashboard.nav.view.range.start;
+        let base = crate::dashboard::format::day_start(date, dashboard.zone) + 8 * HOUR;
+        let mut report = report(&dashboard);
+        let template = report.apps[1].clone();
+        let minute = 60_000;
+        // Twelve apps of a few minutes each, more than the ten the card lists before folding.
+        report.apps = (0..12)
+            .map(|index| tempora::storage::AppSummary {
+                key: format!(r"exe:c:\app{index}.exe"),
+                name: format!("App {index}"),
+                totals: tempora::storage::Totals {
+                    focused_ms: (20 - index) * minute,
+                    running_ms: (20 - index) * minute,
+                    ..template.totals
+                },
+                ..template.clone()
+            })
+            .collect();
+        // Twenty-four sessions, one app each, half an hour apart: a tall Sessions card.
+        report.timeline = (0..24)
+            .map(|index| TimelineEntry {
+                start_ms: base + index * 30 * minute,
+                end_ms: base + index * 30 * minute + 5 * minute,
+                kind: TimelineKind::Focus(format!(r"exe:c:\app{}.exe", index % 12)),
+            })
+            .collect();
+        dashboard
+            .day_report
+            .finish((date, false), Ok(Arc::new(report)));
+        dashboard.nav.drill(Page::Day(date));
+        let output = frame(&ctx, &mut dashboard, [1100.0, 2400.0]);
+        assert!(
+            !has(&output, "more apps"),
+            "nothing folded away: {:?}",
+            texts(&output)
+        );
+        for index in 0..12 {
+            assert!(has(&output, &format!("App {index}")), "App {index} listed");
+        }
     }
 
     fn drag(ctx: &Context, dashboard: &mut Dashboard, from: egui::Pos2, to: egui::Pos2) {

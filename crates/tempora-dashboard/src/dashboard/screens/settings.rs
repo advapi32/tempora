@@ -63,6 +63,37 @@ fn grouped(count: impl ToString) -> String {
         .join(",")
 }
 
+/// A popover of color chips under `anchor`, aligned to its right edge: a title, a line about
+/// the colors, then the chips `grid` draws, three a row. Being a popover rather than a dialog,
+/// it leaves the page in view and undimmed while the colors change. Returns whether a color
+/// changed and whether the popover was dismissed (a press outside it, or Esc).
+fn color_popover(
+    ctx: &egui::Context,
+    id: &str,
+    anchor: Rect,
+    title: &str,
+    detail: &str,
+    grid: impl FnOnce(&mut Ui) -> bool,
+) -> (bool, bool) {
+    // Three chips a row, a little wider than the grid's narrowest chip.
+    const WIDTH: f32 = 3.0 * 160.0 + 2.0 * Tokens::CONTROL_GAP;
+    let output = widgets::anchored_popover(ctx, egui::Id::new(id), anchor, Align::Max, |ui| {
+        let colors = Tokens::get(ui);
+        ui.set_width(WIDTH);
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.label(
+            egui::RichText::new(title)
+                .font(Tokens::medium(Tokens::BODY))
+                .color(colors.fg),
+        );
+        ui.label(widgets::text(detail, Tokens::SECONDARY, colors.fg_muted));
+        ui.add_space(8.0);
+        ui.spacing_mut().item_spacing.y = Tokens::CONTROL_GAP;
+        grid(ui)
+    });
+    (output.inner, output.dismissed)
+}
+
 fn show_in_folder(path: &Path) {
     let _ = Command::new("explorer")
         .arg(format!("/select,{}", path.display()))
@@ -218,22 +249,23 @@ impl Dashboard {
         } else {
             THEME_DETAIL
         };
-        let mut edit = false;
+        let mut edit = None;
         let reset = widgets::setting_row(ui, "Theme", detail, |ui| {
             if !editing {
                 return false;
             }
             // Tight, so Reset reads as belonging to Edit colors….
             ui.spacing_mut().item_spacing.x = 4.0;
-            edit = ui
-                .add(Button::new("Edit colors…", ButtonKind::Secondary).small())
-                .clicked();
+            edit = Some(ui.add(Button::new("Edit colors…", ButtonKind::Secondary).small()));
             ui.add(Button::new("Reset", ButtonKind::Ghost).small())
                 .on_hover_text("Reset the custom colors to Dark's")
                 .clicked()
         });
-        if edit {
-            self.open_colors(crate::dashboard::dialogs::ColorSet::Theme);
+        if edit.as_ref().is_some_and(egui::Response::clicked) {
+            self.popup = match self.popup {
+                Some(Popup::ThemeColors(_)) => None,
+                _ => Some(Popup::ThemeColors(None)),
+            };
         }
         let custom = self.prefs.custom_colors(ui.ctx());
         let (mut chosen, mut copied) = (None, None);
@@ -279,7 +311,13 @@ impl Dashboard {
             self.prefs.choose_theme(ui.ctx(), choice);
         }
         if self.prefs.appearance != ThemeChoice::Custom {
+            if matches!(self.popup, Some(Popup::ThemeColors(_))) {
+                self.popup = None;
+            }
             return;
+        }
+        if let Some(edit) = &edit {
+            self.theme_colors_popover(ui.ctx(), edit.rect);
         }
         let colors = self.prefs.custom_theme.get_or_insert(ThemeColors::DEFAULT);
         let mut changed = false;
@@ -293,6 +331,80 @@ impl Dashboard {
         if changed {
             self.prefs.apply(ui.ctx());
         }
+    }
+
+    /// The custom theme's colors in a popover under Edit colors….
+    fn theme_colors_popover(&mut self, ctx: &egui::Context, anchor: Rect) {
+        let Some(Popup::ThemeColors(mut open)) = self.popup else {
+            return;
+        };
+        let custom = self.prefs.custom_theme.get_or_insert(ThemeColors::DEFAULT);
+        let (changed, dismissed) = color_popover(
+            ctx,
+            "custom-theme-colors",
+            anchor,
+            "Custom theme colors",
+            "Changes show right away. Hover a color for what it paints.",
+            |ui| {
+                // Showing Controls fills in its derived color; it stays unset unless edited.
+                let controls_unset = custom.controls.is_none();
+                let items: Vec<(&'static str, &'static str, &mut [u8; 4])> =
+                    custom.fields().into_iter().collect();
+                let edited = widgets::color_grid(ui, &mut open, "custom-theme", items);
+                if controls_unset && !edited.contains(&"Controls") {
+                    custom.controls = None;
+                }
+                !edited.is_empty()
+            },
+        );
+        if changed {
+            self.prefs.apply(ctx);
+        }
+        self.popup = (!dismissed).then_some(Popup::ThemeColors(open));
+    }
+
+    /// The category colors in a popover under their Edit… button.
+    fn category_colors_popover(&mut self, ctx: &egui::Context, anchor: Rect) {
+        let Some(Popup::CategoryColors(mut open)) = self.popup else {
+            return;
+        };
+        let picked = &mut self.prefs.category_colors;
+        let (changed, dismissed) = color_popover(
+            ctx,
+            "category-colors",
+            anchor,
+            "Category colors",
+            "Changes show right away, in every theme.",
+            |ui| {
+                let dark = ui.visuals().dark_mode;
+                let mut rgbas: Vec<[u8; 4]> = Category::ALL
+                    .iter()
+                    .map(|category| {
+                        picked.get(category).copied().unwrap_or_else(|| {
+                            Tokens::for_dark(dark)
+                                .category(*category)
+                                .to_srgba_unmultiplied()
+                        })
+                    })
+                    .collect();
+                let items: Vec<(&'static str, &'static str, &mut [u8; 4])> = Category::ALL
+                    .iter()
+                    .zip(rgbas.iter_mut())
+                    .map(|(category, rgba)| (category.label(), "", rgba))
+                    .collect();
+                let edited = widgets::color_grid(ui, &mut open, "category-color", items);
+                for (category, rgba) in Category::ALL.iter().zip(&rgbas) {
+                    if edited.contains(&category.label()) {
+                        picked.insert(*category, *rgba);
+                    }
+                }
+                !edited.is_empty()
+            },
+        );
+        if changed {
+            self.prefs.apply(ctx);
+        }
+        self.popup = (!dismissed).then_some(Popup::CategoryColors(open));
     }
 
     /// The theme, with the custom theme's colors nested under it while Custom is chosen, and
@@ -309,7 +421,7 @@ impl Dashboard {
         .rect
     }
 
-    /// The category colors at a glance, edited in their own dialog.
+    /// The category colors at a glance, edited in a popover under Edit….
     fn category_colors(&mut self, ui: &mut Ui) {
         let customized = !self.prefs.category_colors.is_empty();
         let colors = Tokens::get(ui);
@@ -318,11 +430,10 @@ impl Dashboard {
             "Category colors",
             "Used for categories in charts, tags and app icons, in every theme.",
             |ui| {
-                // Tight, so Reset reads as belonging to Edit….
+                // Tight, so Reset reads as belonging to Edit colors…. Named as the Theme
+                // row's button is: both open the same kind of colors popover.
                 ui.spacing_mut().item_spacing.x = 4.0;
-                let edit = ui
-                    .add(Button::new("Edit…", ButtonKind::Secondary).small())
-                    .clicked();
+                let edit = ui.add(Button::new("Edit colors…", ButtonKind::Secondary).small());
                 let reset = customized
                     && ui
                         .add(Button::new("Reset", ButtonKind::Ghost).small())
@@ -348,13 +459,17 @@ impl Dashboard {
                 (edit, reset)
             },
         );
-        if edit {
-            self.open_colors(crate::dashboard::dialogs::ColorSet::Categories);
+        if edit.clicked() {
+            self.popup = match self.popup {
+                Some(Popup::CategoryColors(_)) => None,
+                _ => Some(Popup::CategoryColors(None)),
+            };
         }
         if reset {
             self.prefs.category_colors.clear();
             self.prefs.apply(ui.ctx());
         }
+        self.category_colors_popover(ui.ctx(), edit.rect);
     }
 
     fn capture_card(&mut self, ui: &mut Ui, online: bool) -> Rect {
@@ -468,20 +583,25 @@ impl Dashboard {
                         vec2(width - 40.0, 40.0),
                         Layout::left_to_right(Align::Center),
                         |ui| {
+                            // Take the whole width, not just the text's, so every row's
+                            // remove button lines up at the card's right edge.
+                            ui.set_min_width(ui.available_width());
                             widgets::app_cell(ui, Some(key), &name, Some(&path), category, 28.0);
                         },
                     );
-                    if ui
-                        .add_enabled(
-                            online,
-                            Button::new(&format!("Remove {name}"), ButtonKind::GhostIcon)
-                                .small()
-                                .with_icon(icons::X),
-                        )
-                        .clicked()
-                    {
-                        remove = Some(key.clone());
-                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add_enabled(
+                                online,
+                                Button::new(&format!("Remove {name}"), ButtonKind::GhostIcon)
+                                    .small()
+                                    .with_icon(icons::X),
+                            )
+                            .clicked()
+                        {
+                            remove = Some(key.clone());
+                        }
+                    });
                 });
             }
         })

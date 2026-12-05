@@ -129,6 +129,16 @@ impl Dashboard {
                     });
                 });
             });
+        // Settings owns these popovers. A keyboard shortcut or toolbar action can leave
+        // the page without sending the popover an outside pointer press.
+        if (onboarding || *self.nav.page() != Page::Settings)
+            && matches!(
+                self.popup,
+                Some(Popup::ThemeColors(_) | Popup::CategoryColors(_))
+            )
+        {
+            self.popup = None;
+        }
         // Any page can open the app menu; drawn once, above the page.
         self.app_menu(ctx);
         resize_edges(ctx);
@@ -143,7 +153,26 @@ impl Dashboard {
             self.toast = None;
             return;
         }
-        ctx.request_repaint_after(toast.lifetime() - elapsed);
+        // It rises in when shown and fades out over its last moments, both timed from when it
+        // was shown, so a new toast replacing another rises in again.
+        let left = toast.lifetime() - elapsed;
+        let fade = std::time::Duration::from_secs_f32(widgets::motion::TOAST);
+        let (rise, opacity) = if widgets::motion::enabled(ctx) {
+            let entered = widgets::motion::ease_out(elapsed.as_secs_f32() / fade.as_secs_f32());
+            let leaving = widgets::motion::ease_out(left.as_secs_f32() / fade.as_secs_f32());
+            if elapsed < fade || left < fade {
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(left - fade);
+            }
+            (
+                (1.0 - entered) * widgets::motion::TOAST_RISE,
+                entered.min(leaving),
+            )
+        } else {
+            ctx.request_repaint_after(left);
+            (0.0, 1.0)
+        };
         let action = widgets::toast(
             ctx,
             egui::Id::new("dashboard-toast"),
@@ -152,6 +181,8 @@ impl Dashboard {
             toast
                 .undo
                 .filter(|_| self.recorder_online() && !self.pending),
+            rise,
+            opacity,
         );
         match action {
             Some(ToastAction::Dismiss) => self.toast = None,

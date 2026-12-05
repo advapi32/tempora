@@ -217,66 +217,56 @@ fn control(ui: &mut Ui, label: &str, spec: Control) -> Response {
         None => WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label),
     });
 
-    let active = response.hovered() || response.is_pointer_button_down_on();
+    // Hover fills fade in and out rather than switching.
+    let hover = super::motion::hover(ui.ctx(), &response);
+    let mix = |idle: Color32, active: Color32| idle.lerp_to_gamma(active, hover);
     let mut foreground = spec.text_color.unwrap_or(colors.fg);
     let (fill, border) = match spec.kind {
         ButtonKind::Primary => {
             foreground = colors.primary_fg;
-            let fill = if active {
-                colors.primary.gamma_multiply(0.88)
-            } else {
-                colors.primary
-            };
+            let fill = mix(colors.primary, colors.primary.gamma_multiply(0.88));
             (fill, fill)
         }
         // Destructive actions are red text on a faint red fill: clearly dangerous, without
         // shouting over the rest of the page.
         ButtonKind::Danger => {
             foreground = colors.bad;
-            let fill = colors.bad.gamma_multiply(if active { 0.22 } else { 0.14 });
+            let fill = mix(
+                colors.bad.gamma_multiply(0.14),
+                colors.bad.gamma_multiply(0.22),
+            );
             (fill, Color32::TRANSPARENT)
         }
+        // The segmented control paints its selected option's chip itself, so the chip can
+        // slide from option to option.
         _ if spec.selected == Some(true) && spec.selected_shadow => {
-            let border = if spec.outlined {
-                colors.border
-            } else {
-                Color32::TRANSPARENT
-            };
-            (colors.card, border)
+            (Color32::TRANSPARENT, Color32::TRANSPARENT)
         }
         _ if spec.selected == Some(true) => (colors.muted, colors.fg_subtle),
         // An unselected option inside a muted group: `hover` would match the group's fill.
-        _ if spec.selected_shadow && active => {
-            foreground = colors.fg;
-            (colors.group_hover, Color32::TRANSPARENT)
+        _ if spec.selected_shadow => {
+            if let Some(idle) = spec.text_color {
+                foreground = idle.lerp_to_gamma(colors.fg, hover);
+            }
+            (
+                mix(Color32::TRANSPARENT, colors.group_hover),
+                Color32::TRANSPARENT,
+            )
         }
-        ButtonKind::Secondary | ButtonKind::Icon => (
-            if active {
-                colors.control_hover
-            } else {
-                colors.control
-            },
-            colors.border,
-        ),
+        ButtonKind::Secondary | ButtonKind::Icon => {
+            (mix(colors.control, colors.control_hover), colors.border)
+        }
         ButtonKind::Ghost | ButtonKind::GhostIcon => {
-            let fill = if active {
-                colors.hover
-            } else {
-                Color32::TRANSPARENT
-            };
             let border = if spec.outlined {
                 colors.border
             } else {
                 Color32::TRANSPARENT
             };
-            (fill, border)
+            (mix(Color32::TRANSPARENT, colors.hover), border)
         }
     };
 
     let painter = ui.painter();
-    if spec.selected_shadow && spec.selected == Some(true) {
-        painter.add(colors.raised.as_shape(rect, spec.radius));
-    }
     painter.rect(
         rect,
         spec.radius,
@@ -550,14 +540,47 @@ pub(in crate::dashboard) fn nav(
         |ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             let mut clicked = None;
+            let mut responses = Vec::with_capacity(items.len());
             for (index, (&(label, icon, active), text)) in items.iter().zip(texts).enumerate() {
-                if nav_tab(ui, label, icon, active, text, height).clicked() {
+                let response = nav_tab(ui, label, icon, active, text, height);
+                if response.clicked() {
                     clicked = Some(index);
                 }
+                responses.push(response);
+            }
+            let tabs: Vec<Rect> = responses.iter().map(|response| response.rect).collect();
+            if let (Some(first), Some(active)) = (
+                responses.first(),
+                items.iter().position(|(_, _, active)| *active),
+            ) {
+                paint_nav_underline(ui, first.id.with("nav-underline"), &tabs, active);
             }
             clicked
         },
     )
+}
+
+/// The line under the current tab. Moving to another tab, it glides there along the bar's
+/// bottom edge, its ends tweened relative to the first tab so the window resizing doesn't
+/// drag it behind.
+fn paint_nav_underline(ui: &Ui, id: egui::Id, tabs: &[Rect], active: usize) {
+    use super::motion::{Ease, tween};
+    let (Some(first), Some(tab)) = (tabs.first(), tabs.get(active)) else {
+        return;
+    };
+    let origin = first.left();
+    let left = tween(ui.ctx(), id.with("left"), tab.left() - origin, Ease::FOLLOW);
+    let right = tween(
+        ui.ctx(),
+        id.with("right"),
+        tab.right() - origin,
+        Ease::FOLLOW,
+    );
+    let underline = Rect::from_min_max(
+        pos2(origin + left, tab.bottom() - NAV_UNDERLINE),
+        pos2(origin + right, tab.bottom()),
+    );
+    ui.painter().rect_filled(underline, 0, Tokens::get(ui).fg);
 }
 
 fn nav_tab_width(text_width: f32) -> f32 {
@@ -581,11 +604,11 @@ fn nav_tab(
     response.widget_info(|| {
         WidgetInfo::selected(WidgetType::SelectableLabel, ui.is_enabled(), active, label)
     });
-    let hovered = response.hovered() || response.is_pointer_button_down_on();
-    let color = if active || hovered {
+    let hover = super::motion::hover(ui.ctx(), &response);
+    let color = if active {
         colors.fg
     } else {
-        colors.fg_muted
+        colors.fg_muted.lerp_to_gamma(colors.fg, hover)
     };
     let painter = ui.painter();
     let contents = Tokens::ICON_SIZE + Tokens::CONTROL_GAP + text.size().x;
@@ -605,14 +628,13 @@ fn nav_tab(
         text,
         color,
     );
-    let underline = Rect::from_min_max(
-        pos2(rect.left(), rect.bottom() - NAV_UNDERLINE),
-        rect.right_bottom(),
-    );
-    if active {
-        painter.rect_filled(underline, 0, colors.fg);
-    } else if hovered {
-        painter.rect_filled(underline, 0, colors.border);
+    // The current tab's line is drawn by `nav`, so it can glide between tabs.
+    if !active && hover > 0.0 {
+        let underline = Rect::from_min_max(
+            pos2(rect.left(), rect.bottom() - NAV_UNDERLINE),
+            rect.right_bottom(),
+        );
+        painter.rect_filled(underline, 0, colors.border.gamma_multiply(hover));
     }
     if response.has_focus() {
         super::paint_focus_ring(ui, rect.shrink2(vec2(2.0, 8.0)), Tokens::CONTROL_RADIUS);
@@ -641,6 +663,9 @@ pub(in crate::dashboard) fn segmented<T: Copy + PartialEq>(
             |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 ui.spacing_mut().interact_size.y = 28.0;
+                // The selected option's raised chip goes under the options, filled in once
+                // they are laid out.
+                let chip_slot = ui.painter().add(egui::Shape::Noop);
                 let mut responses = Vec::with_capacity(options.len());
                 let mut next = None;
                 // Only arrow keys move focus along: a click selects without leaving a
@@ -688,10 +713,51 @@ pub(in crate::dashboard) fn segmented<T: Copy + PartialEq>(
                         responses[index].mark_changed();
                     }
                 }
+                if let Some(selected) = options.iter().position(|(option, _)| *option == *value) {
+                    paint_segment_chip(ui, chip_slot, &responses, selected);
+                }
             },
         );
     });
     changed
+}
+
+/// The segmented control's selected chip: raised on the track under the selected option,
+/// gliding there from the option chosen before. Its edges are tweened relative to the first
+/// option, so resizing the window or scrolling moves it with the control at once.
+fn paint_segment_chip(
+    ui: &Ui,
+    slot: egui::layers::ShapeIdx,
+    options: &[Response],
+    selected: usize,
+) {
+    use super::motion::{Ease, tween};
+    let (Some(first), Some(target)) = (options.first(), options.get(selected)) else {
+        return;
+    };
+    let colors = Tokens::get(ui);
+    let origin = first.rect.left();
+    let id = first.id.with("segment-chip");
+    let left = tween(
+        ui.ctx(),
+        id.with("left"),
+        target.rect.left() - origin,
+        Ease::FOLLOW,
+    );
+    let right = tween(
+        ui.ctx(),
+        id.with("right"),
+        target.rect.right() - origin,
+        Ease::FOLLOW,
+    );
+    let chip = Rect::from_x_y_ranges(origin + left..=origin + right, target.rect.y_range());
+    ui.painter().set(
+        slot,
+        egui::Shape::Vec(vec![
+            colors.raised.as_shape(chip, Tokens::SEGMENT_RADIUS).into(),
+            egui::epaint::RectShape::filled(chip, Tokens::SEGMENT_RADIUS, colors.card).into(),
+        ]),
+    );
 }
 
 const SEGMENT_HEIGHT: f32 = 28.0;

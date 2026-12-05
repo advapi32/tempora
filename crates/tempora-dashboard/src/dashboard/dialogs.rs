@@ -1,12 +1,10 @@
-//! Correction, deletion and color dialogs (`Corrections` mockup). Corrections and deletions
-//! show their preview before committing through the recorder, and corrections offer Undo
-//! afterwards; the color dialogs apply their changes as they are made.
+//! Correction and deletion dialogs (`Corrections` mockup). Both show their preview before
+//! committing through the recorder, and corrections offer Undo afterwards.
 
 use eframe::egui::{self, Align, Layout, RichText, Ui, vec2};
 use tempora::model::{Category, ControlRequest};
 
 use super::nav::Page;
-use super::theme::ThemeColors;
 use super::theme::Tokens;
 use super::widgets::{self, Button, ButtonKind, DialogAction};
 use super::{Dashboard, DeletePreview, Job, format};
@@ -16,8 +14,6 @@ pub(super) enum Dialog {
     Delete(DeleteDraft),
     /// Delete the history of several apps: their keys and names.
     DeleteMany(Vec<(String, String)>),
-    /// Edit a set of colors: the custom theme's or the categories'.
-    Colors(ColorsDraft),
 }
 
 pub(super) struct EditDraft {
@@ -30,18 +26,6 @@ pub(super) struct EditDraft {
     pub color: Option<[u8; 4]>,
     pub original_color: Option<[u8; 4]>,
     pub picker_open: bool,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum ColorSet {
-    Theme,
-    Categories,
-}
-
-pub(super) struct ColorsDraft {
-    pub set: ColorSet,
-    /// The color whose picker is open.
-    pub open: Option<&'static str>,
 }
 
 pub(super) struct DeleteDraft {
@@ -59,7 +43,7 @@ impl Dialog {
         match self {
             Self::Edit(edit) => vec![edit.key.clone()],
             Self::Delete(delete) => delete.key.iter().cloned().collect(),
-            Self::DeleteMany(_) | Self::Colors(_) => Vec::new(),
+            Self::DeleteMany(_) => Vec::new(),
         }
     }
 }
@@ -132,11 +116,6 @@ impl Dashboard {
         self.send(Job::DeletePreview(key));
     }
 
-    pub(super) fn open_colors(&mut self, set: ColorSet) {
-        self.popup = None;
-        self.dialog = Some(Dialog::Colors(ColorsDraft { set, open: None }));
-    }
-
     /// Asks before deleting the history of the ticked apps; one app gets the full preview.
     pub(super) fn delete_selected(&mut self, apps: Vec<(String, String)>) {
         match apps.as_slice() {
@@ -167,10 +146,6 @@ impl Dashboard {
                 (Some(_), _) => "Delete app history?".to_owned(),
             },
             Dialog::DeleteMany(apps) => format!("Delete the history of {} apps?", apps.len()),
-            Dialog::Colors(draft) => match draft.set {
-                ColorSet::Theme => "Custom theme colors".to_owned(),
-                ColorSet::Categories => "Category colors".to_owned(),
-            },
         };
         let mut outcome = Outcome::Keep;
         let closed = widgets::modal(ctx, egui::Id::new("correction-dialog"), &title, |ui| {
@@ -179,7 +154,6 @@ impl Dashboard {
                 Dialog::Edit(draft) => self.edit_body(ui, draft),
                 Dialog::Delete(draft) => self.delete_body(ui, draft),
                 Dialog::DeleteMany(apps) => self.delete_many_body(ui, apps),
-                Dialog::Colors(draft) => self.colors_body(ui, draft),
             };
             !matches!(outcome, Outcome::Keep)
         });
@@ -332,10 +306,28 @@ impl Dashboard {
                 if field.changed {
                     draft.color = Some(rgba);
                 }
+                // Says where the color would come from: the icon when it has one, else the
+                // Timeline, which picks one that keeps clear of the day's other apps.
+                let from_icon = self
+                    .prefs
+                    .icon_tones
+                    .get(&draft.key)
+                    .is_some_and(Option::is_some);
+                let (undo, hint) = if from_icon {
+                    (
+                        "Use icon color",
+                        "Drop the picked color and take the one from the app's icon",
+                    )
+                } else {
+                    (
+                        "Let Timeline pick",
+                        "Drop the picked color; the Timeline picks one that stands apart",
+                    )
+                };
                 if draft.color.is_some()
                     && ui
-                        .add(Button::new("Automatic", ButtonKind::Ghost).small())
-                        .on_hover_text("Back to the color the Timeline gives it")
+                        .add(Button::new(undo, ButtonKind::Ghost).small())
+                        .on_hover_text(hint)
                         .clicked()
                 {
                     draft.color = None;
@@ -540,96 +532,5 @@ impl Dashboard {
             Some(DialogAction::Cancel) => Outcome::Close,
             None => Outcome::Keep,
         }
-    }
-
-    /// A grid of the set's colors. Changes apply at once, so the page behind shows them.
-    fn colors_body(&mut self, ui: &mut Ui, draft: &mut ColorsDraft) -> Outcome {
-        let (text, customized) = match draft.set {
-            ColorSet::Theme => (
-                "The colors of the Custom theme. Hover a color for what it paints.",
-                self.prefs
-                    .custom_theme
-                    .is_some_and(|custom| custom != ThemeColors::DEFAULT),
-            ),
-            ColorSet::Categories => (
-                "Used for categories in charts, tags and app icons, in every theme.",
-                !self.prefs.category_colors.is_empty(),
-            ),
-        };
-        description(ui, text);
-        let mut changed = false;
-        match draft.set {
-            ColorSet::Theme => {
-                let custom = self.prefs.custom_theme.get_or_insert(ThemeColors::DEFAULT);
-                // Showing Controls fills in its derived color; it stays unset unless edited.
-                let controls_unset = custom.controls.is_none();
-                let items: Vec<(&'static str, &'static str, &mut [u8; 4])> =
-                    custom.fields().into_iter().collect();
-                let edited = widgets::color_grid(ui, &mut draft.open, "custom-theme", items);
-                if controls_unset && !edited.contains(&"Controls") {
-                    custom.controls = None;
-                }
-                changed |= !edited.is_empty();
-            }
-            ColorSet::Categories => {
-                let dark = ui.visuals().dark_mode;
-                let mut rgbas: Vec<[u8; 4]> = Category::ALL
-                    .iter()
-                    .map(|category| {
-                        self.prefs
-                            .category_colors
-                            .get(category)
-                            .copied()
-                            .unwrap_or_else(|| {
-                                Tokens::for_dark(dark)
-                                    .category(*category)
-                                    .to_srgba_unmultiplied()
-                            })
-                    })
-                    .collect();
-                let items: Vec<(&'static str, &'static str, &mut [u8; 4])> = Category::ALL
-                    .iter()
-                    .zip(rgbas.iter_mut())
-                    .map(|(category, rgba)| (category.label(), "", rgba))
-                    .collect();
-                for title in widgets::color_grid(ui, &mut draft.open, "category-color", items) {
-                    if let Some(index) = Category::ALL.iter().position(|c| c.label() == title) {
-                        self.prefs
-                            .category_colors
-                            .insert(Category::ALL[index], rgbas[index]);
-                        changed = true;
-                    }
-                }
-            }
-        }
-        let (mut reset, mut done) = (false, false);
-        ui.horizontal(|ui| {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = Tokens::CONTROL_GAP;
-                done = ui.add(Button::new("Done", ButtonKind::Primary)).clicked();
-                if customized
-                    && ui
-                        .add(Button::new("Reset", ButtonKind::Ghost))
-                        .on_hover_text(match draft.set {
-                            ColorSet::Theme => "Back to Dark's colors",
-                            ColorSet::Categories => "Back to the theme's colors",
-                        })
-                        .clicked()
-                {
-                    reset = true;
-                }
-            });
-        });
-        if reset {
-            match draft.set {
-                ColorSet::Theme => self.prefs.custom_theme = Some(ThemeColors::DEFAULT),
-                ColorSet::Categories => self.prefs.category_colors.clear(),
-            }
-            changed = true;
-        }
-        if changed {
-            self.prefs.apply(ui.ctx());
-        }
-        if done { Outcome::Close } else { Outcome::Keep }
     }
 }

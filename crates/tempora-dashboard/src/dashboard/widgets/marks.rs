@@ -51,29 +51,46 @@ pub(in crate::dashboard) fn live_dot(ui: &mut Ui) {
     response.on_hover_text("Running now");
 }
 
+const LEGEND_SWATCH: egui::Vec2 = vec2(14.0, 10.0);
+const LEGEND_GAP: f32 = 6.0;
+
+fn legend_text(ui: &Ui, label: &str) -> std::sync::Arc<egui::Galley> {
+    ui.painter().layout_no_wrap(
+        label.to_owned(),
+        egui::FontId::proportional(Tokens::CAPTION),
+        Tokens::get(ui).fg_muted,
+    )
+}
+
 /// Legend entry: a swatch (or hatched box) and a caption label.
+///
+/// Measured first and placed as one item of known size, so a `horizontal_wrapped` row of
+/// entries moves one that doesn't fit to the next line instead of running off its edge.
 pub(in crate::dashboard) fn legend_item(
     ui: &mut Ui,
     color: Option<Color32>,
     label: &str,
 ) -> Response {
+    const SWATCH: egui::Vec2 = LEGEND_SWATCH;
+    const GAP: f32 = LEGEND_GAP;
     let colors = Tokens::get(ui);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        let (rect, _) = ui.allocate_exact_size(vec2(14.0, 10.0), Sense::hover());
-        match color {
-            Some(color) => {
-                ui.painter().rect_filled(snap(ui, rect), 3, color);
-            }
-            None => hatch_gap(ui, rect),
+    let text = legend_text(ui, label);
+    let size = vec2(SWATCH.x + GAP + text.size().x, text.size().y.max(SWATCH.y));
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, ui.is_enabled(), label));
+    let swatch = Rect::from_min_size(pos2(rect.left(), rect.center().y - SWATCH.y / 2.0), SWATCH);
+    match color {
+        Some(color) => {
+            ui.painter().rect_filled(snap(ui, swatch), 3, color);
         }
-        ui.label(
-            RichText::new(label)
-                .size(Tokens::CAPTION)
-                .color(colors.fg_muted),
-        );
-    })
-    .response
+        None => hatch_gap(ui, swatch),
+    }
+    ui.painter().galley(
+        pos2(swatch.right() + GAP, rect.center().y - text.size().y / 2.0),
+        text,
+        colors.fg_muted,
+    );
+    response
 }
 
 #[cfg_attr(not(debug_assertions), allow(dead_code))] // Shown in the debug-only gallery.
@@ -471,4 +488,41 @@ pub(in crate::dashboard) fn tone_tag(ui: &mut Ui, label: &str, color: Color32) {
     ui.painter()
         .galley(snap(ui, rect.center() - text.size() / 2.0), text, color);
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, label));
+}
+
+#[cfg(test)]
+mod tests {
+    use eframe::egui::{Context, RawInput};
+
+    use super::*;
+
+    /// A long legend in a wrapping row wraps onto more lines inside its card rather than
+    /// widening the card, and with it the page, past the window.
+    #[test]
+    fn a_long_legend_wraps_inside_its_width() {
+        let ctx = Context::default();
+        let width = 400.0;
+        let mut right = 0.0_f32;
+        let mut rows = std::collections::BTreeSet::new();
+        ctx.run_ui(RawInput::default(), |ui| {
+            ui.allocate_ui(vec2(width, 600.0), |ui| {
+                ui.set_max_width(width);
+                ui.horizontal_wrapped(|ui| {
+                    for index in 0..20 {
+                        let item =
+                            legend_item(ui, Some(Color32::RED), &format!("App {index} 1h 05m"));
+                        right = right.max(item.rect.right());
+                        rows.insert(item.rect.top().round() as i32);
+                    }
+                });
+            });
+        })
+        .textures_delta
+        .clear();
+        assert!(
+            right <= width + 0.5,
+            "the legend stays within {width}: {right}"
+        );
+        assert!(rows.len() > 1, "it wraps onto more lines");
+    }
 }

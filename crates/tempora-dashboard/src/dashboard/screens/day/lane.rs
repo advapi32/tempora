@@ -32,15 +32,90 @@ pub(super) fn run_description(run: &SliverRun, zone: Tz) -> String {
     )
 }
 
-/// Tooltip for one block: what it was, when, how long, and what a click does.
-pub(super) fn block_tip(block: &BlockVm, highlight: Option<&str>, zone: Tz) -> widgets::LaneTip {
+/// The brief times away inside a stretch, like "briefly away 2×: Brave 40s, Desktop 10s",
+/// or `None` for a stretch without any.
+pub(super) fn away_summary(stretch: &Stretch) -> Option<String> {
+    if stretch.breaks == 0 {
+        return None;
+    }
+    let mut names: Vec<String> = stretch
+        .away
+        .iter()
+        .take(RUN_APPS_SHOWN)
+        .map(|(name, ms)| format!("{name} {}", format::duration(*ms)))
+        .collect();
+    let more = stretch.away.len().saturating_sub(RUN_APPS_SHOWN);
+    if more > 0 {
+        names.push(format!("+{more} more"));
+    }
+    Some(format!(
+        "briefly away {}×: {}",
+        stretch.breaks,
+        names.join(", ")
+    ))
+}
+
+/// Every app used in a stretch with its time there, most first: its own apps and what took
+/// over during brief times away alike, as the session tooltips list them.
+fn apps_in(stretch: &Stretch) -> Vec<(String, i64)> {
+    let mut apps: Vec<(String, i64)> = stretch
+        .apps
+        .iter()
+        .map(|(block, ms)| (block.label().to_owned(), *ms))
+        .collect();
+    for (name, ms) in &stretch.away {
+        match apps.iter_mut().find(|(seen, _)| seen == name) {
+            Some(app) => app.1 += ms,
+            None => apps.push((name.clone(), *ms)),
+        }
+    }
+    apps.sort_by_key(|(_, ms)| std::cmp::Reverse(*ms));
+    apps
+}
+
+/// Each app's color in a tooltip, by the name it shows ("Desktop" for the desktop).
+pub(super) type ColorOf<'a> = &'a dyn Fn(&str) -> egui::Color32;
+
+/// Tooltip rows for apps by time, most first: at most four, and how many more there are.
+fn tip_apps(apps: &[(String, i64)], color_of: ColorOf) -> (Vec<widgets::LaneTipApp>, usize) {
+    let rows = apps
+        .iter()
+        .take(RUN_APPS_SHOWN)
+        .map(|(name, ms)| widgets::LaneTipApp {
+            color: color_of(name),
+            name: name.clone(),
+            ms: *ms,
+        })
+        .collect();
+    (rows, apps.len().saturating_sub(RUN_APPS_SHOWN))
+}
+
+/// Tooltip for an app's stretch (the lane with an app highlighted): the app in its color,
+/// when and how long, any other apps used during it, and what a click does.
+pub(super) fn stretch_tip(
+    stretch: &Stretch,
+    highlight: Option<&str>,
+    zone: Tz,
+    color_of: ColorOf,
+) -> widgets::LaneTip {
+    let block = stretch.first;
+    let apps = apps_in(stretch);
+    // A stretch of one app needs no list: the title already names it.
+    let (apps, more_apps) = if apps.len() > 1 {
+        tip_apps(&apps, color_of)
+    } else {
+        (Vec::new(), 0)
+    };
     widgets::LaneTip {
         title: block.label().to_owned(),
+        title_color: (block.kind == BlockKind::App).then(|| color_of(block.label())),
         lines: vec![format!(
             "{} · {}",
-            span_label(block.start_ms, block.end_ms, zone, "%H:%M"),
-            format::duration(block.end_ms - block.start_ms)
+            span_label(stretch.start_ms, stretch.end_ms, zone, "%H:%M"),
+            format::duration(stretch.own_ms)
         )],
+        apps,
+        more_apps,
         hint: block.key.as_deref().map(|key| {
             if highlight == Some(key) {
                 "Click to stop highlighting · Right-click for options".to_owned()
@@ -51,22 +126,15 @@ pub(super) fn block_tip(block: &BlockVm, highlight: Option<&str>, zone: Tz) -> w
     }
 }
 
-/// Tooltip for a run of quick switches: the span and the apps in it.
-pub(super) fn run_tip(run: &SliverRun, zone: Tz) -> widgets::LaneTip {
-    let mut lines = vec![span_label(run.start_ms, run.end_ms, zone, "%H:%M")];
-    lines.extend(
-        run.apps
-            .iter()
-            .take(RUN_APPS_SHOWN)
-            .map(|(name, ms)| format!("{name} · {}", format::duration(*ms))),
-    );
-    let more = run.apps.len().saturating_sub(RUN_APPS_SHOWN);
-    if more > 0 {
-        lines.push(format!("+{more} more"));
-    }
+/// Tooltip for a run of quick switches: the span and the apps in it, in their colors.
+pub(super) fn run_tip(run: &SliverRun, zone: Tz, color_of: ColorOf) -> widgets::LaneTip {
+    let (apps, more_apps) = tip_apps(&run.apps, color_of);
     widgets::LaneTip {
         title: format!("{} quick switches", run.switches),
-        lines,
+        title_color: None,
+        lines: vec![span_label(run.start_ms, run.end_ms, zone, "%H:%M")],
+        apps,
+        more_apps,
         hint: None,
     }
 }
@@ -90,6 +158,53 @@ pub(super) fn style(
         BlockKind::App => LaneStyle::Solid(app_color(key, palette)),
         BlockKind::Desktop => LaneStyle::Neutral,
         BlockKind::Paused | BlockKind::Gap => LaneStyle::Gap,
+    }
+}
+
+/// A block of the category lane: focus in its category's `color`, the rest as on any lane.
+pub(super) fn category_style(kind: BlockKind, color: egui::Color32) -> LaneStyle {
+    match kind {
+        BlockKind::App => LaneStyle::Solid(color),
+        BlockKind::Desktop => LaneStyle::Neutral,
+        BlockKind::Paused | BlockKind::Gap => LaneStyle::Gap,
+    }
+}
+
+/// A category stretch's label: its main app, with how many others shared it ("VALORANT +2"),
+/// since the color already says the category.
+pub(super) fn category_label(stretch: &Stretch) -> String {
+    let main = stretch.dominant().label();
+    match stretch.apps.len() {
+        0 | 1 => main.to_owned(),
+        apps => format!("{main} +{}", apps - 1),
+    }
+}
+
+/// Tooltip for a category stretch: the category in its color, when, the apps used then in
+/// their colors with their time, and what a click does (show its main app).
+pub(super) fn category_tip(
+    stretch: &Stretch,
+    category: tempora::model::Category,
+    category_color: egui::Color32,
+    highlight: Option<&str>,
+    zone: Tz,
+    color_of: ColorOf,
+) -> widgets::LaneTip {
+    let main = stretch.dominant();
+    let (apps, more_apps) = tip_apps(&apps_in(stretch), color_of);
+    widgets::LaneTip {
+        title: category.label().to_owned(),
+        title_color: Some(category_color),
+        lines: vec![span_label(stretch.start_ms, stretch.end_ms, zone, "%H:%M")],
+        apps,
+        more_apps,
+        hint: main.key.as_deref().map(|key| {
+            if highlight == Some(key) {
+                "Click to stop highlighting · Right-click for options".to_owned()
+            } else {
+                format!("Click to show {} · Right-click for options", main.label())
+            }
+        }),
     }
 }
 

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontId, Galley, Id, Layout, Rect, Response, Sense, Stroke,
-    StrokeKind, Ui, UiBuilder, WidgetInfo, WidgetType, pos2,
+    Ui, UiBuilder, WidgetInfo, WidgetType, pos2,
     text::{LayoutJob, TextWrapping},
     vec2,
 };
@@ -166,9 +166,15 @@ pub(super) fn list_row(
     if selected {
         ui.painter()
             .rect_filled(highlight, Tokens::CONTROL_RADIUS, colors.muted);
-    } else if clickable && response.hovered() {
-        ui.painter()
-            .rect_filled(highlight, Tokens::CONTROL_RADIUS, colors.hover);
+    } else if clickable {
+        let hover = widgets::motion::hover(ui.ctx(), &response);
+        if hover > 0.0 {
+            ui.painter().rect_filled(
+                highlight,
+                Tokens::CONTROL_RADIUS,
+                colors.hover.gamma_multiply(hover),
+            );
+        }
     }
     if response.has_focus() {
         widgets::paint_focus_ring(ui, highlight, Tokens::CONTROL_RADIUS);
@@ -232,46 +238,6 @@ pub(super) fn chevron(ui: &Ui, cell: Rect, open: bool) {
         Tokens::icon(14.0),
         colors.fg_muted,
     );
-}
-
-/// A bordered tag whose left edge is at `left`, centred on `y`. Returns its width.
-pub(super) fn tag(ui: &Ui, left: f32, y: f32, label: &str) -> f32 {
-    let colors = Tokens::get(ui);
-    let galley = ui.painter().layout_no_wrap(
-        label.to_owned(),
-        Tokens::medium(Tokens::MICRO),
-        colors.fg_muted,
-    );
-    let rect = snap(
-        ui,
-        Rect::from_min_size(pos2(left, y - 10.0), vec2(galley.size().x + 14.0, 20.0)),
-    );
-    ui.painter().rect(
-        rect,
-        Tokens::TAG_RADIUS,
-        Color32::TRANSPARENT,
-        Stroke::new(1.0, colors.border),
-        StrokeKind::Inside,
-    );
-    ui.painter().galley(
-        snap(ui, rect.center() - galley.size() / 2.0),
-        galley,
-        colors.fg_muted,
-    );
-    rect.width()
-}
-
-/// Width a tag with `label` takes.
-pub(super) fn tag_width(ui: &Ui, label: &str) -> f32 {
-    ui.painter()
-        .layout_no_wrap(
-            label.to_owned(),
-            Tokens::medium(Tokens::MICRO),
-            Color32::WHITE,
-        )
-        .size()
-        .x
-        + 14.0
 }
 
 /// A 6 px bar across `cell`: segments of time, most first, on a muted track.
