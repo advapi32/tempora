@@ -291,6 +291,9 @@ impl WindowsObserver {
             .and_then(Path::file_stem)
             .map(|stem| stem.to_string_lossy().into_owned());
         if let Some(package) = process.package_identity() {
+            if path.is_some_and(|path| self.recognizer.is_packaged_installer(path)) {
+                return None;
+            }
             let fallback = AppIdentity {
                 key: AppKey::Package(&package.to_lowercase()).to_string(),
                 name: stem.unwrap_or_else(|| package.clone()),

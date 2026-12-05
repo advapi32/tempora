@@ -80,6 +80,7 @@ While recording, it checks the foreground app and idle time about every 2 second
 | Naming apps | `GetFileVersionInfoSizeW`, `GetFileVersionInfoW`, `VerQueryValueW` read executable descriptions and product names from disk. `SHParseDisplayName` and `SHGetFileInfoW` look up Store app names with the shell. The lookup uses `CoInitializeEx`, `CoTaskMemFree` and `CoUninitialize` to manage its Windows resources. |
 | Local file checks | `QueryDosDeviceW` checks the drive mapping. Automatic file lookups skip network locations, redirected drives, and paths through symlinks or junctions. |
 | Fullscreen games | `GetWindowRect`, `MonitorFromWindow`, `GetMonitorInfoW` |
+| Filtering installers | Reads local executable headers and version metadata. For Inno Setup it uses `LoadLibraryExW` in data-file mode and reads the loader resource. |
 | Idle time | `GetLastInputInfo`, `GetTickCount64`: when you last used the keyboard or mouse, never what you typed |
 | Lock, sleep, sign-out | `ProcessIdToSessionId`, `WTSQuerySessionInformationW`, `WTSRegisterSessionNotification` |
 | Tray, dashboard and start at sign-in | `Shell_NotifyIconW`, `TrackPopupMenu`, a named pipe limited to your account and session, and `RegSetKeyValueW`/`RegDeleteKeyValueW` on your own `...\CurrentVersion\Run` entry |
@@ -88,6 +89,8 @@ While recording, it checks the foreground app and idle time about every 2 second
 
 <details>
 <summary><b>How apps are recognized</b></summary>
+
+Tempora filters recognizable installers before adding apps to the Library. It checks local evidence such as Inno Setup resources, WiX Burn bundles, NSIS uninstaller headers, and Windows Installer metadata. NSIS also powers portable apps, so a regular NSIS launcher needs a second installation clue. An unrecognized installer can still appear as an app.
 
 Games come from Windows' own list of games, the one the Game Bar uses, so a title from any store or launcher lands in **Games** with its proper name. Steam and Riot games are matched to their install folders. An app Windows lists without a game ID counts as a game once it has been seen running fullscreen. Installs of the same game in two places are grouped into one entry. Other apps are named from their executable's description, or from the Start menu for Store apps.
 

@@ -105,15 +105,16 @@ impl ReportIntervals {
     fn load(conn: &Connection, span: Span) -> Result<Self> {
         let mut intervals = Self::default();
         let mut query = conn.prepare(
-            "SELECT i.kind, i.start_ms, i.end_ms, a.key, a.edited_name, a.name,
+            "SELECT CASE WHEN i.kind = ?3 AND s.key IS NULL THEN ?4 ELSE i.kind END,
+                    i.start_ms, i.end_ms, a.key, a.edited_name, a.name,
                     a.edited_category, a.category
              FROM intervals i
              LEFT JOIN qualified_apps s ON s.key = i.app_key
              LEFT JOIN apps a ON a.key = s.effective_key
              WHERE i.end_ms > ?1 AND i.start_ms < ?2
-               AND (i.app_key IS NULL OR s.key IS NOT NULL)",
+               AND (i.app_key IS NULL OR s.key IS NOT NULL OR i.kind = ?3)",
         )?;
-        let mut rows = query.query(params![span.start, span.end])?;
+        let mut rows = query.query(params![span.start, span.end, FOCUS, UNKNOWN])?;
         while let Some(row) = rows.next()? {
             let kind: i64 = row.get(0)?;
             let Some(clipped) = span.intersection(Span {

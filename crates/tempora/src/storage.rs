@@ -188,6 +188,7 @@ impl Store {
         migrate_v3(&tx)?;
         migrate_v4(&tx)?;
         migrate_v5(&tx)?;
+        migrate_installer_history(&tx)?;
         tx.commit()?;
         Ok(Self { conn })
     }
@@ -1198,7 +1199,7 @@ mod tests {
         let version: u32 = store
             .conn
             .pragma_query_value(None, "user_version", |row| row.get(0))?;
-        assert_eq!(version, 5);
+        assert_eq!(version, 8);
         let apps = column_names(&store, "apps")?;
         for column in ["fullscreen_seen", "fingerprint", "grouping"] {
             assert!(apps.iter().any(|name| name == column), "missing {column}");
@@ -1210,6 +1211,92 @@ mod tests {
                 "missing {column}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn upgrading_hides_old_installers_even_after_a_new_app_reuses_their_path() -> Result<()> {
+        let database = TempDatabase::new();
+        let inno = AppIdentity {
+            name: "Setup/Uninstall".into(),
+            ..app("exe:C:/Temp/is-00002.tmp/payload.tmp", Category::Other)
+        };
+        let download = AppIdentity {
+            name: "Editor Setup Wizard".into(),
+            ..app("exe:D:/Packages/Editor-2.4-setup-x64.exe", Category::Other)
+        };
+        let installed = app(
+            "exe:C:/Program Files/Editor/Editor.exe",
+            Category::Utilities,
+        );
+        let edited = AppIdentity {
+            name: "Setup/Uninstall".into(),
+            ..app("exe:D:/Tools/Setup.exe", Category::Other)
+        };
+        let ambiguous = AppIdentity {
+            name: "Display Setup-x64".into(),
+            ..app("exe:D:/Tools/Display Setup-x64.exe", Category::Utilities)
+        };
+        {
+            let store = Store::open_writer(&database.0)?;
+            store.record(&[
+                observation(10, 20, IntervalKind::Focus(inno.clone())),
+                observation(10, 30, IntervalKind::Presence(download.clone())),
+                observation(30, 40, IntervalKind::Focus(installed.clone())),
+                observation(40, 50, IntervalKind::Focus(edited.clone())),
+                observation(50, 60, IntervalKind::Focus(ambiguous.clone())),
+            ])?;
+            store.edit_app(&edited.key, "Device configuration", Category::Utilities)?;
+            store.conn.pragma_update(None, "user_version", 5)?;
+        }
+        let store = Store::open_writer(&database.0)?;
+        assert_eq!(
+            store.qualified_keys()?,
+            [installed.key, ambiguous.key, edited.key]
+        );
+        let report = store.report_between(10, 60, false)?;
+        assert_eq!(report.apps.len(), 3);
+        assert_eq!(
+            report.timeline[0],
+            TimelineEntry {
+                start_ms: 10,
+                end_ms: 20,
+                kind: TimelineKind::Unknown
+            }
+        );
+        let replacement = app(&inno.key, Category::Utilities);
+        store.record(&[
+            observation(20, 30, IntervalKind::Focus(replacement.clone())),
+            observation(
+                60,
+                70,
+                IntervalKind::Focus(app(&download.key, Category::Utilities)),
+            ),
+        ])?;
+        let report = store.report_between(10, 70, false)?;
+        assert_eq!(report.timeline[0].kind, TimelineKind::Unknown);
+        assert_eq!(app_report(&report, &replacement.key).totals.focused_ms, 10);
+        assert_eq!(app_report(&report, &download.key).totals.running_ms, 10);
+        assert_eq!(store.interval_count()?, 7);
+        Ok(())
+    }
+
+    #[test]
+    fn upgrading_restores_foreground_history_hidden_without_recorded_installer_evidence()
+    -> Result<()> {
+        let store = Store::open_writer(Path::new(":memory:"))?;
+        let editor = AppIdentity {
+            name: "Portable Editor".into(),
+            ..app("exe:D:/Tools/Editor.exe", Category::Productivity)
+        };
+        store.record(&[observation(10, 20, IntervalKind::Focus(editor.clone()))])?;
+        store.conn.execute("UPDATE apps SET qualified = 0", [])?;
+        store.conn.pragma_update(None, "user_version", 7)?;
+
+        migrate_installer_history(&store.conn)?;
+
+        let report = store.report_between(10, 20, false)?;
+        assert_eq!(app_report(&report, &editor.key).totals.focused_ms, 10);
         Ok(())
     }
 
@@ -1266,7 +1353,7 @@ mod tests {
         let version: u32 = store
             .conn
             .pragma_query_value(None, "user_version", |row| row.get(0))?;
-        assert_eq!(version, 5);
+        assert_eq!(version, 8);
         assert_eq!(grouping(&store, "exe:b")?.as_deref(), Some("user"));
         assert_eq!(grouping(&store, "exe:a")?, None);
         assert!(

@@ -1,6 +1,7 @@
 pub mod catalog;
 mod game_store;
 mod installed;
+pub(crate) mod installer;
 #[cfg(windows)]
 mod msi;
 mod names;
@@ -140,6 +141,7 @@ impl Recognizer {
         path: &Path,
         mut fallback: AppIdentity,
     ) -> Option<AppIdentity> {
+        let path_text = path.to_string_lossy();
         if self
             .local_app_data
             .as_deref()
@@ -147,7 +149,11 @@ impl Recognizer {
         {
             return None;
         }
-        if let Some(product) = products::for_executable(&path.to_string_lossy()) {
+        let version = self.versions.read(path);
+        if installer::matches(path, version.as_ref()) {
+            return None;
+        }
+        if let Some(product) = products::for_executable(&path_text) {
             return Some(product);
         }
         let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -167,7 +173,6 @@ impl Recognizer {
         let entries = self.games.entries(&file_name.to_lowercase());
         let game = match_game(path, &entries)
             .filter(|game| game.title_id.is_some() || self.fullscreen_seen.contains(&fallback.key));
-        let version = self.versions.read(path);
         if let Some(game) = game {
             fallback.name = names::game_name(path, &game, version.as_ref(), &fallback.name);
             fallback.category = Category::Games;
@@ -232,6 +237,11 @@ impl Recognizer {
             Some(name) => AppIdentity { name, ..fallback },
             None => fallback,
         }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn is_packaged_installer(&self, path: &Path) -> bool {
+        installer::matches(path, self.versions.read(path).as_ref())
     }
 
     /// The catalog's category for an executable: through the installed app that owns its folder,
@@ -464,6 +474,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn installers_are_filtered_before_they_can_become_apps_or_games() {
+        let (mut recognizer, _) = with_fakes(
+            &[("renamed.exe", game(Some("42"), None, None))],
+            &[
+                ("bootstrap.tmp", version(None, Some("Setup/Uninstall"))),
+                ("renamed.exe", version(None, Some("Setup/Uninstall"))),
+                ("editorsetup.exe", version(Some("Example Setup"), None)),
+                (
+                    "editor-2.4-setup-x64.exe",
+                    version(None, Some("Example Setup Wizard")),
+                ),
+                (
+                    "viewer-installer-v2.4-arm64.exe",
+                    version(None, Some("Viewer Installer")),
+                ),
+                ("setup.exe", version(None, Some("Example Setup Wizard"))),
+                ("unins001.exe", version(None, Some("Setup/Uninstall"))),
+                (
+                    "msiexec.exe",
+                    version(Some("Windows Installer - Unicode"), None),
+                ),
+            ],
+        );
+        for path in [
+            "C:/Temp/is-00001.tmp/bootstrap.tmp",
+            "D:/Packages/Editor-2.4-setup-x64.exe",
+            "D:/Packages/EditorSetup.EXE",
+            "D:/Packages/Viewer-installer-v2.4-arm64.exe",
+            "D:/Game/setup.exe",
+            "D:/Game/unins001.exe",
+            "C:/Windows/System32/msiexec.exe",
+            "C:/Tools/renamed.exe",
+        ] {
+            assert!(
+                recognizer
+                    .identify_executable(Path::new(path), fallback())
+                    .is_none(),
+                "{path}"
+            );
+        }
+        for path in [
+            "C:/Program Files/Editor/Editor.exe",
+            "C:/Program Files/Setup Factory/Setup Factory.exe",
+            "C:/Program Files/Advanced Installer/Advanced Installer.exe",
+            "D:/Utilities/Display Setup-x64.exe",
+            "C:/Temp/island.tmp/tool.tmp",
+            "C:/Temp/portable.exe",
+        ] {
+            assert!(
+                recognizer
+                    .identify_executable(Path::new(path), fallback())
+                    .is_some(),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
     fn pending_update_payloads_are_filtered_by_their_staging_directory() {
         let (mut recognizer, _) = with_fakes(&[], &[]);
         recognizer.local_app_data = Some(windows_path_key(Path::new(r"D:\Profile\Local")));
@@ -473,17 +541,17 @@ mod tests {
                 true,
             ),
             (r"D:\Profile\Local\Another-updater\pending\update.exe", true),
-            (r"D:\Profile\Local\Programs\Example\setup.exe", false),
+            (r"D:\Profile\Local\Programs\Example\program.exe", false),
             (
                 r"D:\Profile\Local\Example-updater\pending\extra\program.exe",
                 false,
             ),
             (r"D:\Profile\Local\Example\pending\program.exe", false),
             (
-                r"D:\Profile\LocalBackup\Example-updater\pending\setup.exe",
+                r"D:\Profile\LocalBackup\Example-updater\pending\program.exe",
                 false,
             ),
-            (r"D:\Downloads\Example-updater\pending\setup.exe", false),
+            (r"D:\Downloads\Example-updater\pending\program.exe", false),
         ] {
             assert_eq!(
                 recognizer
@@ -653,6 +721,7 @@ mod tests {
     fn version(product: Option<&str>, description: Option<&str>) -> VersionInfo {
         VersionInfo {
             company: None,
+            original_filename: None,
             product: product.map(str::to_owned),
             description: description.map(str::to_owned),
         }
@@ -938,6 +1007,7 @@ mod tests {
     fn publisher(company: Option<&str>, product: Option<&str>) -> VersionInfo {
         VersionInfo {
             company: company.map(str::to_owned),
+            original_filename: None,
             product: product.map(str::to_owned),
             description: None,
         }

@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::model::{AppIdentity, Settings};
-use crate::recognition::known_product_for_key;
+use crate::model::{AppIdentity, AppKey, Settings};
+use crate::recognition::{installer, known_product_for_key};
 
 use super::*;
 
@@ -166,5 +166,67 @@ pub(super) fn migrate_v5(conn: &Connection) -> Result<()> {
         )?;
         conn.pragma_update(None, "user_version", 5)?;
     }
+    Ok(())
+}
+
+/// Hide old installer activity using the evidence that was recorded with it.
+/// Explicit corrections and their undo states take precedence.
+pub(super) fn migrate_installer_history(conn: &Connection) -> Result<()> {
+    let version: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if !(5..=7).contains(&version) {
+        return Ok(());
+    }
+    if version >= 6 {
+        // Earlier builds could revoke qualification by inspecting the current file. A
+        // recorded foreground interval is enough to recover a previously qualified app.
+        conn.execute(
+            "UPDATE apps SET qualified = 1 WHERE qualified = 0 AND key GLOB 'exe:*'
+               AND EXISTS (SELECT 1 FROM intervals WHERE app_key = apps.key AND kind = ?1)",
+            [FOCUS],
+        )?;
+    }
+    let mut query = conn.prepare(
+        "SELECT a.key, a.name FROM apps a WHERE a.key GLOB 'exe:*'
+           AND a.edited_name IS NULL AND a.edited_category IS NULL AND a.grouping IS NOT 'user'
+           AND NOT EXISTS (SELECT 1 FROM apps m WHERE m.group_key = a.key AND m.grouping = 'user')
+           AND NOT EXISTS (SELECT 1 FROM correction_undo u WHERE u.app_key = a.key OR u.group_key = a.key)",
+    )?;
+    let rows = query.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut installers = Vec::new();
+    for row in rows {
+        let (key, name) = row?;
+        if AppKey::parse(&key)
+            .executable()
+            .is_some_and(|path| installer::stored(path, &name))
+        {
+            installers.push(key);
+        }
+    }
+    for key in installers {
+        // The recorder never emits this key. A new app at the old path can be qualified
+        // without claiming the installer's intervals. Their foreground time stays anonymous.
+        let archived = format!("installer-history:{key}");
+        conn.execute(
+            "INSERT INTO apps(key, name, category)
+             SELECT ?2, name, category FROM apps WHERE key = ?1",
+            params![key, archived],
+        )?;
+        conn.execute(
+            "UPDATE intervals SET app_key = ?2 WHERE app_key = ?1",
+            params![key, archived],
+        )?;
+        conn.execute(
+            "UPDATE apps SET group_key = NULL WHERE group_key = ?1",
+            [&key],
+        )?;
+        conn.execute(
+            "UPDATE apps SET qualified = 0, group_key = NULL, fingerprint = NULL, fullscreen_seen = 0
+             WHERE key = ?1",
+            [&key],
+        )?;
+    }
+    conn.pragma_update(None, "user_version", 8)?;
     Ok(())
 }
