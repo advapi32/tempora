@@ -708,7 +708,7 @@ fn tick_box(ui: &mut Ui, cell: Rect, id: egui::Id, tick: Tick, label: &str) -> e
         )
     });
     let rect = Rect::from_center_size(cell.center(), egui::vec2(16.0, 16.0));
-    widgets::check_mark(ui, rect, tick != Tick::None, false);
+    widgets::check_mark(ui, response.id, rect, tick != Tick::None, false);
     if tick == Tick::Some {
         // Cover the tick with a dash.
         ui.painter().rect_filled(rect, 4, colors.primary);

@@ -3,6 +3,10 @@ mod dialogs;
 mod format;
 #[cfg(debug_assertions)]
 mod gallery;
+/// Timeline colors derived from app icons.
+mod icon_color;
+#[cfg(debug_assertions)]
+mod icon_preview;
 mod icons;
 #[cfg(debug_assertions)]
 pub(super) use gallery::Gallery;
@@ -131,6 +135,27 @@ impl<K: Clone + PartialEq, V> Cached<K, V> {
     }
 }
 
+/// Points one line of mouse-wheel scrolling moves. At Windows' default of three lines a notch,
+/// a notch scrolls about 100 points, as in Edge and Explorer; egui's own 40 points a notch
+/// feels slow beside them. Touchpads report exact distances and aren't affected.
+const WHEEL_LINE: f32 = 33.0;
+/// Lines a notch scrolls when Windows scrolls a screen at a time or can't say: its default.
+const WHEEL_LINES_DEFAULT: u32 = 3;
+
+/// How far one notch of the mouse wheel scrolls, for Windows' lines-per-notch setting.
+fn wheel_notch(lines: Option<u32>) -> f32 {
+    lines.unwrap_or(WHEEL_LINES_DEFAULT) as f32 * WHEEL_LINE
+}
+
+/// Makes a mouse-wheel notch scroll as far as Windows' "lines to scroll at a time" asks.
+#[cfg(not(test))]
+fn follow_wheel_setting(ctx: &egui::Context) {
+    let notch = wheel_notch(tempora::win::wheel_scroll_lines());
+    if ctx.options(|options| options.input_options.line_scroll_speed) != notch {
+        ctx.options_mut(|options| options.input_options.line_scroll_speed = notch);
+    }
+}
+
 pub(super) struct Toast {
     pub message: String,
     pub error: bool,
@@ -202,6 +227,8 @@ impl Dashboard {
     pub fn new(context: &eframe::CreationContext<'_>) -> Self {
         theme::setup(&context.egui_ctx);
         widgets::motion::set_enabled(&context.egui_ctx, tempora::win::animations_enabled());
+        #[cfg(not(test))]
+        follow_wheel_setting(&context.egui_ctx);
         caption::install(context);
         let prefs = Preferences::load(context.storage);
         prefs.apply(&context.egui_ctx);
@@ -605,7 +632,11 @@ impl Dashboard {
                     self.settings_state.exporting = false;
                     self.settings_state.export = Some(result);
                 }
-                Update::Icon(key, image) => icons::store(ctx, key, image),
+                Update::Icon(key, image, tone) => {
+                    // Kept, so the Timeline knows the app's color before its icon loads.
+                    self.prefs.icon_tones.insert(key.clone(), tone);
+                    icons::store(ctx, key, image);
+                }
                 Update::Covered(month, days) => {
                     self.covered_pending.remove(&month);
                     if let Some(days) = days {
@@ -680,13 +711,15 @@ impl eframe::App for Dashboard {
         if now >= self.next_refresh {
             self.request_status();
             self.next_refresh = now + STATUS_PERIOD;
-            // Follows Windows' "Animation effects" setting when it changes while open.
+            // Follows Windows' "Animation effects" and wheel settings when they change while
+            // open.
             #[cfg(not(test))]
             {
                 let animate = tempora::win::animations_enabled();
                 if animate != widgets::motion::enabled(context) {
                     widgets::motion::set_enabled(context, animate);
                 }
+                follow_wheel_setting(context);
             }
         }
         if now >= self.next_poll {
@@ -728,6 +761,19 @@ impl eframe::App for Dashboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wheel_notch_follows_windows_lines_per_notch() {
+        assert_eq!(wheel_notch(Some(3)), 99.0, "about a browser's 100 points");
+        assert_eq!(wheel_notch(Some(6)), 2.0 * wheel_notch(Some(3)));
+        assert_eq!(
+            wheel_notch(None),
+            wheel_notch(Some(3)),
+            "a screen at a time, or unreadable, falls back to three lines"
+        );
+        let egui_default = egui::InputOptions::default().line_scroll_speed;
+        assert!(wheel_notch(Some(1)) < egui_default && egui_default < wheel_notch(Some(3)));
+    }
 
     #[test]
     fn undo_walks_this_dashboards_corrections_newest_first() {

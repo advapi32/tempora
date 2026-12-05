@@ -327,9 +327,15 @@ pub(in crate::dashboard) fn table_row(
     if style.selected {
         ui.painter()
             .rect_filled(highlight, Tokens::CONTROL_RADIUS, colors.muted);
-    } else if style.clickable && response.hovered() {
-        ui.painter()
-            .rect_filled(highlight, Tokens::CONTROL_RADIUS, colors.hover);
+    } else if style.clickable {
+        let hover = super::motion::hover(ui.ctx(), &response);
+        if hover > 0.0 {
+            ui.painter().rect_filled(
+                highlight,
+                Tokens::CONTROL_RADIUS,
+                colors.hover.gamma_multiply(hover),
+            );
+        }
     }
     if style.separator {
         ui.painter().hline(

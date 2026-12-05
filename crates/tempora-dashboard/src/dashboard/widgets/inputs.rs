@@ -69,12 +69,14 @@ pub(in crate::dashboard) fn category_chip(
         )
     });
     let opacity = if dimmed && !selected { 0.6 } else { 1.0 };
+    let hover = super::motion::hover(ui.ctx(), &response);
     let (fill, border) = if selected {
         (colors.muted, colors.fg_subtle)
-    } else if response.hovered() {
-        (colors.hover, colors.border)
     } else {
-        (Color32::TRANSPARENT, colors.border)
+        (
+            Color32::TRANSPARENT.lerp_to_gamma(colors.hover, hover),
+            colors.border,
+        )
     };
     let radius = (height / 2.0) as u8;
     let painter = ui.painter();
@@ -109,30 +111,42 @@ pub(in crate::dashboard) fn category_chip(
     response
 }
 
-pub(in crate::dashboard) fn check_mark(ui: &Ui, rect: Rect, checked: bool, round: bool) {
+/// A tick box, or a radio dot when `round`. Checking fills it with the accent and the tick
+/// or dot grows in; unchecking runs back. `id` is the owning widget's, to keep the fade.
+pub(in crate::dashboard) fn check_mark(
+    ui: &Ui,
+    id: egui::Id,
+    rect: Rect,
+    checked: bool,
+    round: bool,
+) {
     let colors = Tokens::get(ui);
     let radius = if round { 8 } else { 4 };
-    if checked {
-        ui.painter().rect_filled(rect, radius, colors.primary);
-        if round {
-            ui.painter()
-                .circle_filled(rect.center(), 3.0, colors.primary_fg);
-        } else {
-            ui.painter().text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                icons::CHECK,
-                Tokens::icon(12.0),
-                colors.primary_fg,
-            );
-        }
-    } else {
+    let t = super::motion::fade(ui.ctx(), id.with("check"), checked, super::motion::HOVER);
+    if t < 1.0 {
         ui.painter().rect(
             rect,
             radius,
             colors.card,
             Stroke::new(1.0, colors.fg_subtle),
             StrokeKind::Inside,
+        );
+    }
+    if t <= 0.0 {
+        return;
+    }
+    ui.painter()
+        .rect_filled(rect, radius, colors.primary.gamma_multiply(t));
+    let mark = colors.primary_fg.gamma_multiply(t);
+    if round {
+        ui.painter().circle_filled(rect.center(), 3.0 * t, mark);
+    } else {
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            icons::CHECK,
+            Tokens::icon(8.0 + 4.0 * t),
+            mark,
         );
     }
 }
@@ -176,7 +190,7 @@ pub(in crate::dashboard) fn checkbox(
     });
     let opacity = if ui.is_enabled() { 1.0 } else { 0.4 };
     let box_rect = Rect::from_min_size(rect.min + vec2(0.0, 1.0), vec2(16.0, 16.0));
-    check_mark(ui, box_rect, *checked, false);
+    check_mark(ui, response.id, box_rect, *checked, false);
     let x = box_rect.right() + Tokens::CONTROL_GAP;
     let title_height = title.size().y;
     ui.painter().galley(
@@ -230,13 +244,15 @@ pub(in crate::dashboard) fn radio_card(
     response.widget_info(|| {
         WidgetInfo::selected(WidgetType::RadioButton, ui.is_enabled(), selected, title)
     });
+    let hover = super::motion::hover(ui.ctx(), &response);
     let (fill, border) = if selected {
         // The filled dot and muted fill mark the choice; the border stays quiet.
         (colors.muted, colors.border)
-    } else if response.hovered() {
-        (colors.hover, colors.border)
     } else {
-        (colors.card, colors.border)
+        (
+            colors.card.lerp_to_gamma(colors.hover, hover),
+            colors.border,
+        )
     };
     let opacity = if ui.is_enabled() { 1.0 } else { 0.5 };
     ui.painter().rect(
@@ -247,7 +263,7 @@ pub(in crate::dashboard) fn radio_card(
         StrokeKind::Inside,
     );
     let dot = Rect::from_min_size(rect.min + vec2(padding, padding + 1.0), vec2(16.0, 16.0));
-    check_mark(ui, dot, selected, true);
+    check_mark(ui, response.id, dot, selected, true);
     let x = dot.right() + 10.0;
     let y = rect.top() + padding;
     ui.painter()
@@ -332,12 +348,14 @@ pub(in crate::dashboard) fn app_check_row(
     response.widget_info(|| {
         WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), *checked, name)
     });
-    if response.hovered() {
-        ui.painter().rect_filled(rect, 0, colors.hover);
+    let hover = super::motion::hover(ui.ctx(), &response);
+    if hover > 0.0 {
+        ui.painter()
+            .rect_filled(rect, 0, colors.hover.gamma_multiply(hover));
     }
     let box_rect =
         Rect::from_center_size(pos2(rect.left() + 22.0, rect.center().y), vec2(16.0, 16.0));
-    check_mark(ui, box_rect, *checked, false);
+    check_mark(ui, response.id, box_rect, *checked, false);
     let mut child = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(Rect::from_min_max(

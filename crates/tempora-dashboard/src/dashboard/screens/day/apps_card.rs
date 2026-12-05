@@ -22,13 +22,15 @@ fn columns(width: f32) -> [Option<f32>; 5] {
 }
 const GAP: f32 = 14.0;
 
-/// The card at its natural height. Returns its action.
+/// The card. Beside a taller card ending at `reach`, it uses the room for more rows instead
+/// of folding apps away. Returns its action.
 pub(super) fn apps_card(
     ui: &mut Ui,
     vm: &DayVm,
     palette: &HashMap<String, eframe::egui::Color32>,
     viewport_bottom: f32,
     online: bool,
+    reach: Option<f32>,
 ) -> Option<DayAction> {
     let (focused, unfocused): (Vec<&DayApp>, Vec<&DayApp>) =
         vm.apps.iter().partition(|app| app.focused_ms > 0);
@@ -64,6 +66,14 @@ pub(super) fn apps_card(
                     .count();
                 let mut cut = minute.min(TOP);
                 if focused.len() - cut == 1 {
+                    cut = focused.len();
+                }
+                // Beside a taller Sessions card, every app is listed while they all fit
+                // above its bottom edge: the room shows more apps rather than staying empty.
+                let room = reach.map_or(0.0, |bottom| {
+                    bottom - widgets::TITLED_TABLE_BOTTOM - 1.0 - ui.cursor().top()
+                });
+                if focused.len() as f32 * FULL_ROW <= room {
                     cut = focused.len();
                 }
                 let (shown, rest) = focused.split_at(cut);
@@ -124,14 +134,13 @@ fn app_row(
         colors.fg,
         Align::Min,
     );
-    card::bar(
-        ui,
-        cells[2],
-        &[(
-            app_color(Some(&app.key), palette),
-            app.focused_ms as f32 / top as f32,
-        )],
-    );
+    // The bar is in the app's category color, as on the lane, turning to the app's own color
+    // while the row is hovered.
+    let hover = crate::dashboard::widgets::motion::hover(ui.ctx(), &response);
+    let color = colors
+        .category(app.category)
+        .lerp_to_gamma(app_color(Some(&app.key), palette), hover);
+    card::bar(ui, cells[2], &[(color, app.focused_ms as f32 / top as f32)]);
     card::text(
         ui,
         cells[3],

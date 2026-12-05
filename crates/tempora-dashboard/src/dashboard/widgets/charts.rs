@@ -24,6 +24,8 @@ const LANE_DIMMED: f32 = 0.3;
 const LANE_HOVER: f32 = 0.14;
 /// The lane wipes in from the left this long.
 const LANE_REVEAL: f32 = 0.5;
+/// Corner radius at the ends of a lane stretch; where blocks meet, sides are square.
+const LANE_BLOCK_RADIUS: u8 = 3;
 /// A drag shorter than this across the lane is not a pick.
 const LANE_PICK_MIN: f32 = 6.0;
 
@@ -821,6 +823,74 @@ pub(in crate::dashboard) fn hour_histogram(
 mod tests {
     use super::*;
 
+    /// Blocks that meet form one bar: square where they meet, with no seam of track between,
+    /// and rounded only at the stretch's ends, where it meets a recording gap or nothing.
+    #[test]
+    fn meeting_lane_blocks_form_one_bar_rounded_only_at_its_ends() {
+        let ctx = eframe::egui::Context::default();
+        motion::set_enabled(&ctx, false);
+        let (red, blue, green) = (Color32::RED, Color32::BLUE, Color32::GREEN);
+        let block = |start: f32, end: f32, style: LaneStyle| LaneBlock {
+            start,
+            end,
+            style,
+            label: None,
+            description: String::new(),
+            tooltip: None,
+            dimmed: false,
+        };
+        let blocks = [
+            block(0.0, 0.3, LaneStyle::Solid(red)),
+            // A fraction of a pixel short of the first: still one bar.
+            block(0.3004, 0.5, LaneStyle::Solid(blue)),
+            block(0.5, 0.6, LaneStyle::Gap),
+            block(0.6, 0.8, LaneStyle::Solid(green)),
+        ];
+        let mut output = ctx.run_ui(eframe::egui::RawInput::default(), |ui| {
+            ui.allocate_ui(vec2(1000.0, 60.0), |ui| {
+                ui.set_width(1000.0);
+                lane(ui, 44.0, &[], &blocks, None, None);
+            });
+        });
+        output.textures_delta.clear();
+        let mut painted = std::collections::HashMap::new();
+        fn collect(
+            shape: &eframe::egui::Shape,
+            out: &mut std::collections::HashMap<[u8; 4], (Rect, CornerRadius)>,
+        ) {
+            match shape {
+                eframe::egui::Shape::Rect(rect) => {
+                    out.insert(rect.fill.to_array(), (rect.rect, rect.corner_radius));
+                }
+                eframe::egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut painted);
+        }
+        let (red_rect, red_corners) = painted[&red.to_array()];
+        let (blue_rect, blue_corners) = painted[&blue.to_array()];
+        let (_, green_corners) = painted[&green.to_array()];
+        let r = LANE_BLOCK_RADIUS;
+        assert_eq!(red_rect.right(), blue_rect.left(), "no seam between them");
+        assert_eq!(
+            (red_corners.nw, red_corners.ne),
+            (r, 0),
+            "rounded at the start only"
+        );
+        assert_eq!(
+            (blue_corners.nw, blue_corners.ne),
+            (0, r),
+            "square where it meets red, rounded at the gap"
+        );
+        assert_eq!(
+            (green_corners.nw, green_corners.ne),
+            (r, r),
+            "a stretch of its own"
+        );
+    }
+
     #[test]
     fn the_pointer_finds_its_slice_and_thin_slices_stay_reachable() {
         // 100 px tall: a 1-minute sliver on top of 99 minutes, and an empty series skipped.
@@ -1023,26 +1093,75 @@ pub(in crate::dashboard) struct LaneBlock {
     pub dimmed: bool,
 }
 
-/// A lane block's tooltip: a title, detail lines, and a quiet hint about what clicking does.
+/// A lane block's tooltip: a title (with its color's swatch, when it has one), detail lines,
+/// the apps used then with their colors and times, and a quiet hint about what clicking does.
 pub(in crate::dashboard) struct LaneTip {
     pub title: String,
+    pub title_color: Option<Color32>,
     pub lines: Vec<String>,
+    /// Each app's swatch, name and time, drawn as the session tooltips draw them.
+    pub apps: Vec<LaneTipApp>,
+    /// Apps used then but left out of `apps`, counted as "+N more".
+    pub more_apps: usize,
     pub hint: Option<String>,
+}
+
+pub(in crate::dashboard) struct LaneTipApp {
+    pub color: Color32,
+    pub name: String,
+    pub ms: i64,
 }
 
 fn lane_tip(ui: &mut Ui, tip: &LaneTip) {
     let colors = Tokens::get(ui);
-    ui.spacing_mut().item_spacing.y = 2.0;
-    ui.label(
-        eframe::egui::RichText::new(&tip.title)
-            .font(Tokens::medium(Tokens::SECONDARY))
-            .color(colors.fg),
-    );
+    // Rows size to their text, not to the app's control height.
+    ui.spacing_mut().interact_size.y = 0.0;
+    ui.spacing_mut().item_spacing = vec2(8.0, 2.0);
+    let title = eframe::egui::RichText::new(&tip.title)
+        .font(Tokens::medium(Tokens::SECONDARY))
+        .color(colors.fg);
+    match tip.title_color {
+        Some(color) => {
+            ui.horizontal(|ui| {
+                super::swatch(ui, color, 8.0);
+                ui.label(title);
+            });
+        }
+        None => {
+            ui.label(title);
+        }
+    }
     for line in &tip.lines {
         ui.label(
             eframe::egui::RichText::new(line)
                 .font(Tokens::mono(Tokens::CAPTION))
                 .color(colors.fg_muted),
+        );
+    }
+    if !tip.apps.is_empty() {
+        ui.add_space(2.0);
+        ui.spacing_mut().item_spacing.y = 4.0;
+    }
+    for app in &tip.apps {
+        ui.horizontal(|ui| {
+            super::swatch(ui, app.color, 8.0);
+            ui.label(
+                eframe::egui::RichText::new(&app.name)
+                    .size(Tokens::SECONDARY)
+                    .color(colors.fg),
+            );
+            ui.label(
+                eframe::egui::RichText::new(format::duration(app.ms))
+                    .font(Tokens::mono(Tokens::SECONDARY))
+                    .color(colors.fg_muted),
+            );
+        });
+    }
+    if tip.more_apps > 0 {
+        ui.label(
+            eframe::egui::RichText::new(format!("+{} more", tip.more_apps))
+                .size(Tokens::CAPTION)
+                .color(colors.fg_subtle),
         );
     }
     if let Some(hint) = &tip.hint {
@@ -1180,12 +1299,36 @@ pub(in crate::dashboard) fn lane(
     let scrub = scale.map(|_| ui.interact(rect, id.with("scrub"), Sense::drag()));
     let dragging = scrub.as_ref().is_some_and(Response::dragged);
     let mut response = LaneResponse::default();
+    // Recorded time reads as one continuous bar: blocks that meet (within a seam's width)
+    // butt edge to edge with square sides, and only the ends of each stretch, where it meets
+    // a pause, a recording gap or empty track, are rounded.
+    const SEAM: f32 = 1.5;
+    let x = |at: f32| rect.left() + rect.width() * at.clamp(0.0, 1.0);
+    let meets = |before: usize, after: usize| {
+        let (a, b) = (&blocks[before], &blocks[after]);
+        a.style != LaneStyle::Gap && b.style != LaneStyle::Gap && x(b.start) - x(a.end) < SEAM
+    };
     for (index, block) in blocks.iter().enumerate() {
         if block.end <= 0.0 || block.start >= 1.0 {
             continue;
         }
-        let left = rect.left() + rect.width() * block.start.clamp(0.0, 1.0);
-        let right = (rect.left() + rect.width() * block.end.clamp(0.0, 1.0)).max(left + 1.0);
+        let joins_before = index > 0 && meets(index - 1, index);
+        let joins_after = index + 1 < blocks.len() && meets(index, index + 1);
+        let left = x(block.start);
+        // A block that meets the next one reaches it, so no hairline of track shows between.
+        let right = if joins_after {
+            x(blocks[index + 1].start)
+        } else {
+            x(block.end)
+        }
+        .max(left + 1.0);
+        let round = |joined: bool| if joined { 0 } else { LANE_BLOCK_RADIUS };
+        let corners = CornerRadius {
+            nw: round(joins_before),
+            sw: round(joins_before),
+            ne: round(joins_after),
+            se: round(joins_after),
+        };
         let area = snap(
             ui,
             Rect::from_min_max(
@@ -1229,18 +1372,22 @@ pub(in crate::dashboard) fn lane(
             LaneStyle::Solid(color) => {
                 painter.rect_filled(
                     area,
-                    3,
+                    corners,
                     color.gamma_multiply(motion::lerp(1.0, LANE_DIMMED, dim)),
                 );
                 if lit > 0.0 {
-                    painter.rect_filled(area, 3, Color32::WHITE.gamma_multiply(LANE_HOVER * lit));
+                    painter.rect_filled(
+                        area,
+                        corners,
+                        Color32::WHITE.gamma_multiply(LANE_HOVER * lit),
+                    );
                 }
                 Color32::WHITE
             }
             LaneStyle::Neutral => {
                 painter.rect(
                     area,
-                    3,
+                    corners,
                     colors.card,
                     Stroke::new(1.0, colors.border),
                     StrokeKind::Inside,

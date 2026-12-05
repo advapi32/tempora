@@ -1,10 +1,10 @@
-//! Motion: eased tweens for chart values, hover fades and page entrances.
+//! Motion: eased tweens for chart values, hover fades and page, popover and toast entrances.
 //!
 //! Every animation settles within half a second and then stops asking for frames, so an idle
 //! window stays idle. All of them, egui's own included, turn off with Windows' "Animation
 //! effects" setting (see [`set_enabled`]).
 
-use eframe::egui::{Context, Id, Theme, emath::easing};
+use eframe::egui::{Context, Id, Response, Theme, emath::easing};
 
 /// A chart's marks grow in this long the first time it is drawn.
 pub(in crate::dashboard) const ENTER: f32 = 0.45;
@@ -14,6 +14,14 @@ pub(in crate::dashboard) const CHANGE: f32 = 0.3;
 pub(in crate::dashboard) const HOVER: f32 = 0.14;
 /// A page fades in this long.
 pub(in crate::dashboard) const PAGE: f32 = 0.18;
+/// A popover or menu fades in and settles under its anchor in this long.
+pub(in crate::dashboard) const POPOVER: f32 = 0.16;
+/// How far above its resting place a popover starts, so it seems to drop from its anchor.
+pub(in crate::dashboard) const POPOVER_DROP: f32 = 6.0;
+/// A toast rises in, and later fades out, in this long.
+pub(in crate::dashboard) const TOAST: f32 = 0.22;
+/// How far below its resting place a toast starts.
+pub(in crate::dashboard) const TOAST_RISE: f32 = 10.0;
 /// Each further bar starts growing this much after the one before it.
 pub(in crate::dashboard) const STAGGER: f32 = 0.018;
 /// The longest stagger, so a 90-day chart doesn't take seconds to fill in.
@@ -142,6 +150,32 @@ pub(in crate::dashboard) fn tween(ctx: &Context, id: Id, target: f32, ease: Ease
 pub(in crate::dashboard) fn fade(ctx: &Context, id: Id, on: bool, time: f32) -> f32 {
     let time = if enabled(ctx) { time } else { 0.0 };
     ctx.animate_bool_with_time_and_easing(id, on, time, easing::cubic_out)
+}
+
+/// The hover wash of a widget: 0 to 1 while it is hovered or pressed, fading both ways, so
+/// a pointer sweeping across a list leaves a short trail instead of flickering.
+pub(in crate::dashboard) fn hover(ctx: &Context, response: &Response) -> f32 {
+    let on = response.hovered() || response.is_pointer_button_down_on();
+    fade(ctx, response.id.with("hover"), on, HOVER)
+}
+
+/// 0 to 1 over `time` from the first frame `id` is drawn, then 1 while it keeps being drawn:
+/// the entrance of something that appears, like a popover.
+pub(in crate::dashboard) fn enter(ctx: &Context, id: Id, time: f32) -> f32 {
+    tween(
+        ctx,
+        id,
+        1.0,
+        Ease {
+            enter: time,
+            ..Ease::GROW
+        },
+    )
+}
+
+/// `t` (0 to 1, linear) eased out like every other motion here.
+pub(in crate::dashboard) fn ease_out(t: f32) -> f32 {
+    easing::cubic_out(t.clamp(0.0, 1.0))
 }
 
 pub(in crate::dashboard) fn lerp(from: f32, to: f32, t: f32) -> f32 {

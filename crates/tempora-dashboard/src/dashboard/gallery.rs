@@ -9,6 +9,7 @@ use super::widgets::{
 
 pub(crate) struct Gallery {
     samples: [Samples; 2],
+    icon_preview: super::icon_preview::IconPreview,
 }
 
 struct Samples {
@@ -48,6 +49,7 @@ impl Gallery {
         theme::setup(ctx);
         Self {
             samples: std::array::from_fn(|_| Samples::default()),
+            icon_preview: super::icon_preview::IconPreview::default(),
         }
     }
 
@@ -92,6 +94,7 @@ impl Gallery {
                         },
                     );
                     self.samples[index].show(ui);
+                    self.icon_preview.show(ui);
                 });
         });
     }

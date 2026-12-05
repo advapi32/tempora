@@ -46,8 +46,8 @@ use windows_sys::Win32::{
             AllowSetForegroundWindow, EnumChildWindows, EnumWindows, GW_OWNER, GWL_EXSTYLE,
             GWL_STYLE, GetClassNameW, GetDesktopWindow, GetForegroundWindow, GetShellWindow,
             GetWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-            IsWindowVisible, PostMessageW, SPI_GETCLIENTAREAANIMATION, SW_RESTORE,
-            SetForegroundWindow, ShowWindowAsync, SystemParametersInfoW, WM_CLOSE,
+            IsWindowVisible, PostMessageW, SPI_GETCLIENTAREAANIMATION, SPI_GETWHEELSCROLLLINES,
+            SW_RESTORE, SetForegroundWindow, ShowWindowAsync, SystemParametersInfoW, WM_CLOSE,
         },
     },
 };
@@ -429,4 +429,18 @@ pub fn animations_enabled() -> bool {
         SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut enabled).cast(), 0)
     };
     read == 0 || enabled != 0
+}
+
+/// Lines one notch of the mouse wheel scrolls, from Windows' "lines to scroll at a time"
+/// setting (Bluetooth & devices > Mouse). `None` when it is set to scroll a screen at a time,
+/// or can't be read.
+pub fn wheel_scroll_lines() -> Option<u32> {
+    // What the setting reads while "one screen at a time" is chosen (WHEEL_PAGESCROLL).
+    const PAGE: u32 = u32::MAX;
+    let mut lines: u32 = 0;
+    // SAFETY: SPI_GETWHEELSCROLLLINES writes one UINT through the pointer, which points at a
+    // live u32 for the whole call.
+    let read =
+        unsafe { SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, (&raw mut lines).cast(), 0) };
+    (read != 0 && lines != 0 && lines != PAGE).then_some(lines)
 }

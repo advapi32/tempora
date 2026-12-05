@@ -10,9 +10,7 @@ mod sessions_card;
 use std::collections::HashMap;
 
 use chrono::NaiveDate;
-use eframe::egui::{
-    self, Align, Layout, Rect, RichText, Sense, Ui, UiBuilder, WidgetInfo, WidgetType, vec2,
-};
+use eframe::egui::{self, Align, Layout, Rect, RichText, Sense, Ui, UiBuilder, vec2};
 use egui_phosphor::regular as icons;
 
 use apps_card::*;
@@ -115,16 +113,18 @@ impl Dashboard {
             }
             Some(vm) => {
                 let lane_window = window(vm, self.nav.view.zoom);
-                // Each app keeps the palette slot it was first given, on every day.
-                assign_app_slots(&mut self.prefs.app_slots, &vm.apps);
-                let palette: HashMap<String, egui::Color32> = vm
-                    .apps
-                    .iter()
-                    .filter_map(|app| {
-                        let color = self.prefs.app_color(&app.key)?;
-                        Some((app.key.clone(), color))
-                    })
-                    .collect();
+                // Apps whose icon tone isn't known yet ask for their icon; until it comes they
+                // are colored as if it were grey.
+                for app in vm.apps.iter().filter(|app| app.focused_ms > 0) {
+                    if !self.prefs.icon_tones.contains_key(&app.key) {
+                        crate::dashboard::icons::lookup(ui.ctx(), &app.key);
+                    }
+                }
+                let palette: HashMap<String, egui::Color32> = day_palette(
+                    &vm.apps,
+                    |key| self.prefs.picked_app_color(key),
+                    |key| self.prefs.icon_tones.get(key).copied().flatten(),
+                );
                 let categories: HashMap<String, Category> = vm
                     .apps
                     .iter()
@@ -169,23 +169,24 @@ impl Dashboard {
                     let apps_width = width - gap - sessions_width;
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
-                        let first = ui
-                            .allocate_ui_with_layout(
-                                vec2(sessions_width, 0.0),
-                                Layout::top_down(Align::Min),
-                                |ui| {
-                                    ui.set_width(sessions_width);
-                                    sessions_card(ui, &sessions, &context, viewport_bottom)
-                                },
-                            )
-                            .inner;
+                        let first = ui.allocate_ui_with_layout(
+                            vec2(sessions_width, 0.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_width(sessions_width);
+                                sessions_card(ui, &sessions, &context, viewport_bottom)
+                            },
+                        );
+                        // Apps reaches down to the Sessions card's bottom, so the pair ends level.
+                        let reach = Some(first.response.rect.bottom());
+                        let first = first.inner;
                         let second = ui
                             .allocate_ui_with_layout(
                                 vec2(apps_width, 0.0),
                                 Layout::top_down(Align::Min),
                                 |ui| {
                                     ui.set_width(apps_width);
-                                    apps_card(ui, vm, &palette, viewport_bottom, online)
+                                    apps_card(ui, vm, &palette, viewport_bottom, online, reach)
                                 },
                             )
                             .inner;
@@ -409,10 +410,18 @@ impl Dashboard {
             day_start + offset.round() as i64
         };
         let shown = (glide(0, target.0), glide(1, target.1));
-        let at = |ms: i64| position(ms, shown);
-        let ms_at = |at: f32| shown.0 + ((shown.1 - shown.0) as f64 * f64::from(at)).round() as i64;
+        // Active hours folds long recording gaps down, so a short session after midnight
+        // doesn't squeeze the evening into a corner. The lane spans the card's inner width.
+        let lane_px = ui.available_width() - 2.0 * f32::from(Tokens::CARD_PADDING) - 2.0;
+        let axis = if self.nav.view.zoom == DayZoom::Active {
+            Axis::folding(shown, &vm.foreground, lane_px)
+        } else {
+            Axis::linear(shown)
+        };
+        let at = |ms: i64| axis.at(ms);
+        let ms_at = |at: f32| axis.ms_at(at);
         // Labels for where the lane is going, placed where it is now.
-        let ticks: Vec<(f32, String)> = tick_times(target, vm)
+        let ticks: Vec<(f32, String)> = tick_times(target, vm, axis.folds())
             .into_iter()
             .map(|(ms, label)| (at(ms), label))
             .collect();
@@ -421,20 +430,21 @@ impl Dashboard {
         let reach = (shown.0.min(target.0), shown.1.max(target.1));
         let visible = |block: &&BlockVm| block.end_ms > reach.0 && block.start_ms < reach.1;
         let zone = self.zone;
-        let describe = |block: &BlockVm| {
+        let describe = |stretch: &Stretch| {
             format!(
-                "{} – {}, {}, {}",
-                format::local(block.start_ms, zone, "%H:%M"),
-                format::local(block.end_ms, zone, "%H:%M"),
-                block.label(),
-                format::duration(block.end_ms - block.start_ms)
+                "{} – {}, {}, {}{}",
+                format::local(stretch.start_ms, zone, "%H:%M"),
+                format::local(stretch.end_ms, zone, "%H:%M"),
+                stretch.first.label(),
+                format::duration(stretch.own_ms),
+                away_summary(stretch)
+                    .map(|away| format!(", {away}"))
+                    .unwrap_or_default()
             )
         };
-        // A legend entry under the pointer previews its highlight. The legend is drawn below
-        // the lane, so this frame uses what it reported last frame.
-        let preview_id = ui.id().with("legend-preview");
-        let previewed: Option<String> = ui.data(|data| data.get_temp(preview_id));
-        let shown_highlight = previewed.as_deref().or(highlight);
+        // A category under the pointer in the legend dims the others (see below).
+        let category_preview_id = ui.id().with("legend-category-preview");
+        let shown_highlight = highlight;
         let mut action = None;
         let zoomed = self.nav.view.zoomed();
         // The preset a reset would go back to.
@@ -508,42 +518,143 @@ impl Dashboard {
                 .cloned()
                 .collect();
             widgets::lane_axis(ui, &labels);
-            // Slivers too thin to see merge into one block per run.
+            // The lane shows categories: what the day went on, in the Overview's colors, with
+            // the apps of one category joined into one stretch (hover it for its apps). With an
+            // app highlighted it shows apps instead: that app in its own color, the rest dimmed.
+            let category_of: HashMap<&str, Category> = vm
+                .apps
+                .iter()
+                .map(|app| (app.key.as_str(), app.category))
+                .collect();
+            let category = |block: &BlockVm| {
+                block
+                    .key
+                    .as_deref()
+                    .and_then(|key| category_of.get(key))
+                    .copied()
+                    .unwrap_or(Category::Other)
+            };
+            // Tooltips show each app in its color for the day, as the session tooltips do;
+            // the desktop in the lane's neutral.
+            let name_colors: HashMap<&str, egui::Color32> = vm
+                .apps
+                .iter()
+                .rev()
+                .map(|app| (app.name.as_str(), app_color(Some(&app.key), palette)))
+                .collect();
+            let color_of = |name: &str| match name {
+                "Desktop" => colors.fg_subtle,
+                name => name_colors.get(name).copied().unwrap_or(Tokens::APP_OTHER),
+            };
+            // A legend entry under the pointer previews its category: the others dim. The
+            // legend is drawn below the lane, so this frame uses what it reported last frame.
+            let previewed_category: Option<Category> =
+                ui.data(|data| data.get_temp(category_preview_id));
+            let by_app = shown_highlight.is_some();
+            let category_dimmed = |block: &BlockVm| {
+                block.kind == BlockKind::App
+                    && previewed_category.is_some_and(|previewed| previewed != category(block))
+            };
+            // Blocks of the same thing that meet, or that have a brief time away between them
+            // ending back in it, join; slivers still too thin to see merge into one per run.
             let visible_foreground: Vec<&BlockVm> = vm.foreground.iter().filter(visible).collect();
-            // The app of each block, for a right-click; merged runs have none.
+            // Widths are measured at the unfolded scale.
+            let (scale_window, scale_px) = axis.scale(lane_width);
+            let stretches = if by_app {
+                bridge_brief_switches(&visible_foreground, scale_window, scale_px, |a, b| {
+                    a.key == b.key
+                })
+            } else {
+                bridge_brief_switches(&visible_foreground, scale_window, scale_px, |a, b| {
+                    category(a) == category(b)
+                })
+            };
+            // The app each block stands for, for a click or right-click: a category stretch's
+            // main app. Merged runs have none.
             let (foreground, foreground_apps): (Vec<LaneBlock>, Vec<Option<String>>) =
-                merge_slivers(&visible_foreground, target, lane_width, SLIVER_PX)
+                merge_slivers(stretches, scale_window, scale_px, SLIVER_PX)
                     .into_iter()
                     .map(|item| match item {
-                        LaneItem::Block(block) => (
-                            LaneBlock {
-                                start: at(block.start_ms),
-                                end: at(block.end_ms),
-                                style: style(block.kind, block.key.as_deref(), palette),
-                                label: Some(block.name.clone()),
-                                description: format!(
-                                    "{}{}",
-                                    describe(block),
-                                    click_hint(block, highlight)
-                                ),
-                                tooltip: Some(block_tip(block, highlight, zone)),
-                                dimmed: is_dimmed(block, shown_highlight),
-                            },
-                            block.key.clone(),
-                        ),
+                        LaneItem::Block(stretch) => {
+                            let block = stretch.first;
+                            let main = stretch.dominant();
+                            let lane_block = if by_app || block.kind != BlockKind::App {
+                                LaneBlock {
+                                    start: at(stretch.start_ms),
+                                    end: at(stretch.end_ms),
+                                    style: style(block.kind, block.key.as_deref(), palette),
+                                    // A folded gap says how long it was, since its width
+                                    // no longer does.
+                                    label: Some(
+                                        if axis.is_folded(stretch.start_ms, stretch.end_ms) {
+                                            format::duration(stretch.end_ms - stretch.start_ms)
+                                        } else {
+                                            block.name.clone()
+                                        },
+                                    ),
+                                    description: format!(
+                                        "{}{}",
+                                        describe(&stretch),
+                                        click_hint(block, highlight)
+                                    ),
+                                    tooltip: Some(stretch_tip(
+                                        &stretch, highlight, zone, &color_of,
+                                    )),
+                                    dimmed: if by_app {
+                                        is_dimmed(block, shown_highlight)
+                                    } else {
+                                        category_dimmed(block)
+                                    },
+                                }
+                            } else {
+                                let block_category = category(block);
+                                LaneBlock {
+                                    start: at(stretch.start_ms),
+                                    end: at(stretch.end_ms),
+                                    style: category_style(
+                                        block.kind,
+                                        colors.category(block_category),
+                                    ),
+                                    label: Some(category_label(&stretch)),
+                                    description: format!(
+                                        "{}: {}{}",
+                                        block_category.label(),
+                                        describe(&stretch),
+                                        click_hint(main, highlight)
+                                    ),
+                                    tooltip: Some(category_tip(
+                                        &stretch,
+                                        block_category,
+                                        colors.category(block_category),
+                                        highlight,
+                                        zone,
+                                        &color_of,
+                                    )),
+                                    dimmed: category_dimmed(block),
+                                }
+                            };
+                            (lane_block, main.key.clone())
+                        }
                         LaneItem::Run(run) => (
                             LaneBlock {
                                 start: at(run.start_ms),
                                 end: at(run.end_ms),
-                                style: style(
-                                    run.dominant.kind,
-                                    run.dominant.key.as_deref(),
-                                    palette,
-                                ),
+                                style: if by_app {
+                                    style(run.dominant.kind, run.dominant.key.as_deref(), palette)
+                                } else {
+                                    category_style(
+                                        run.dominant.kind,
+                                        colors.category(category(run.dominant)),
+                                    )
+                                },
                                 label: None,
                                 description: run_description(&run, zone),
-                                tooltip: Some(run_tip(&run, zone)),
-                                dimmed: is_dimmed(run.dominant, shown_highlight),
+                                tooltip: Some(run_tip(&run, zone, &color_of)),
+                                dimmed: if by_app {
+                                    is_dimmed(run.dominant, shown_highlight)
+                                } else {
+                                    category_dimmed(run.dominant)
+                                },
                             },
                             None,
                         ),
@@ -635,68 +746,52 @@ impl Dashboard {
             if clear_highlight {
                 action = Some(DayAction::SetHighlight(None));
             }
-            // The legend is the summary: each top app with its focused time in the day. Hover
-            // an app to preview its highlight; click to keep it.
-            // Most focused first, as the day's apps are listed.
-            let top: Vec<(egui::Color32, &DayApp)> = vm
-                .apps
-                .iter()
-                .filter_map(|app| palette.get(&app.key).map(|&color| (color, app)))
-                .collect();
-            let other_ms = other_focus_ms(&vm.apps, palette);
-            let mut hovered_app = None;
+            // The legend explains the lane's colors: the day's categories, most time first, each
+            // with its time in front (hover one to see where it falls: the others dim), or with
+            // an app highlighted, that app.
+            let mut hovered_category = None;
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 16.0;
-                for (color, app) in &top {
-                    let on = highlight == Some(app.key.as_str());
-                    let color = *color;
-                    let faded = shown_highlight.is_some_and(|key| key != app.key);
-                    let item = widgets::legend_item(
-                        ui,
-                        Some(if faded {
-                            color.gamma_multiply(0.3)
-                        } else {
-                            color
-                        }),
-                        &format!("{} {}", app.name, format::duration(app.focused_ms)),
-                    );
-                    let item = ui.interact(
-                        item.rect,
-                        ui.id().with(("legend", &app.key)),
-                        Sense::click(),
-                    );
-                    item.widget_info(|| {
-                        let verb = if on { "Stop highlighting" } else { "Highlight" };
-                        WidgetInfo::labeled(
-                            WidgetType::Button,
-                            ui.is_enabled(),
-                            format!("{verb} {}", app.name),
-                        )
-                    });
-                    widgets::focus_ring(ui, &item, 3);
-                    if item.hovered() {
-                        hovered_app = Some(app.key.clone());
-                    }
-                    if item.clicked() {
-                        action = Some(DayAction::SetHighlight((!on).then(|| app.key.clone())));
-                    }
-                }
-                if other_ms > 0 {
+                if let Some(app) =
+                    shown_highlight.and_then(|key| vm.apps.iter().find(|app| app.key == key))
+                {
                     widgets::legend_item(
                         ui,
-                        Some(Tokens::APP_OTHER),
-                        &format!("Other apps {}", format::duration(other_ms)),
+                        Some(app_color(Some(&app.key), palette)),
+                        &format!("{} {}", app.name, format::duration(app.focused_ms)),
                     );
+                    widgets::legend_item(
+                        ui,
+                        Some(Tokens::APP_OTHER.gamma_multiply(0.3)),
+                        "Other apps, dimmed",
+                    );
+                } else {
+                    for (category, ms) in category_totals(&vm.apps) {
+                        let color = colors.category(category);
+                        let faded = previewed_category.is_some_and(|shown| shown != category);
+                        let item = widgets::legend_item(
+                            ui,
+                            Some(if faded {
+                                color.gamma_multiply(0.3)
+                            } else {
+                                color
+                            }),
+                            &format!("{} {}", category.label(), format::duration(ms)),
+                        );
+                        if item.hovered() {
+                            hovered_category = Some(category);
+                        }
+                    }
                 }
                 if vm.gaps_ms > 0 {
                     widgets::legend_item(ui, None, "Not recording");
                 }
             });
-            ui.data_mut(|data| match hovered_app {
-                Some(key) => {
-                    data.insert_temp(preview_id, key);
+            ui.data_mut(|data| match hovered_category {
+                Some(category) => {
+                    data.insert_temp(category_preview_id, category);
                 }
-                None => data.remove::<String>(preview_id),
+                None => data.remove::<Category>(category_preview_id),
             });
         });
         if reset && self.dialog.is_none() && self.popup.is_none() {
@@ -893,9 +988,331 @@ mod tests {
     const WINDOW: (i64, i64) = (0, 100_000);
     const LANE_PX: f32 = 1000.0;
 
+    /// Sliver merging on its own: every block a stretch of its own, nothing bridged.
     fn merged(blocks: &[BlockVm], lane_px: f32) -> Vec<LaneItem<'_>> {
+        let stretches = blocks.iter().map(Stretch::single).collect();
+        merge_slivers(stretches, WINDOW, lane_px, SLIVER_PX)
+    }
+
+    fn bridged(blocks: &[BlockVm], lane_px: f32) -> Vec<Stretch<'_>> {
         let refs: Vec<&BlockVm> = blocks.iter().collect();
-        merge_slivers(&refs, WINDOW, lane_px, SLIVER_PX)
+        bridge_brief_switches(&refs, WINDOW, lane_px, |a, b| a.key == b.key)
+    }
+
+    fn block(from: i64, to: i64, kind: BlockKind) -> BlockVm {
+        BlockVm {
+            start_ms: from,
+            end_ms: to,
+            kind,
+            name: format!("{kind:?}"),
+            key: None,
+        }
+    }
+
+    /// Example categories: Steam and Spotify are "games" here, brave and vesktop not.
+    fn example_category(block: &BlockVm) -> Category {
+        match block.key.as_deref() {
+            Some("steam" | "spotify") => Category::Games,
+            Some("brave") => Category::Browsers,
+            _ => Category::Communication,
+        }
+    }
+
+    fn by_category(blocks: &[BlockVm], lane_px: f32) -> Vec<Stretch<'_>> {
+        let refs: Vec<&BlockVm> = blocks.iter().collect();
+        bridge_brief_switches(&refs, WINDOW, lane_px, |a, b| {
+            example_category(a) == example_category(b)
+        })
+    }
+
+    #[test]
+    fn apps_of_one_category_in_a_row_make_one_stretch_listing_them() {
+        // Two games back to back: one Games stretch, no break, its apps by time.
+        let blocks = [
+            app_block(0, 30_000, "steam"),
+            app_block(30_000, 75_000, "spotify"),
+            app_block(75_000, 90_000, "brave"),
+        ];
+        let stretches = by_category(&blocks, LANE_PX);
+        assert_eq!(stretches.len(), 2, "the browser keeps its own stretch");
+        let games = &stretches[0];
+        assert_eq!((games.start_ms, games.end_ms), (0, 75_000));
+        assert_eq!(games.breaks, 0, "meeting blocks are no break");
+        let apps: Vec<(&str, i64)> = games
+            .apps
+            .iter()
+            .map(|(block, ms)| (block.key.as_deref().unwrap(), *ms))
+            .collect();
+        assert_eq!(apps, [("spotify", 45_000), ("steam", 30_000)]);
+        assert_eq!(games.dominant().key.as_deref(), Some("spotify"));
+        assert_eq!(category_label(games), "Spotify +1");
+    }
+
+    #[test]
+    fn a_brief_switch_to_another_category_joins_the_category_stretch() {
+        // A quick look at vesktop between two games reads as part of the Games stretch.
+        let blocks = [
+            app_block(0, 30_000, "steam"),
+            app_block(30_000, 30_300, "vesktop"),
+            app_block(30_300, 60_000, "spotify"),
+        ];
+        let stretches = by_category(&blocks, LANE_PX);
+        assert_eq!(stretches.len(), 1);
+        assert_eq!(stretches[0].breaks, 1);
+        assert_eq!(stretches[0].away, [("vesktop".to_owned(), 300)]);
+        assert_eq!(stretches[0].own_ms, 59_700);
+    }
+
+    #[test]
+    fn a_category_tooltip_lists_the_apps_used_in_their_colors_and_nothing_more() {
+        let blocks = [
+            app_block(0, 30_000, "steam"),
+            app_block(30_000, 30_300, "vesktop"),
+            app_block(30_300, 45_000, "spotify"),
+        ];
+        let stretches = by_category(&blocks, LANE_PX);
+        let games = egui::Color32::GREEN;
+        let color_of = |name: &str| match name {
+            "Steam" => egui::Color32::BLUE,
+            "Spotify" => egui::Color32::RED,
+            _ => egui::Color32::GRAY,
+        };
+        let tip = category_tip(
+            &stretches[0],
+            Category::Games,
+            games,
+            None,
+            chrono_tz::UTC,
+            &color_of,
+        );
+        assert_eq!(tip.title, "Games");
+        assert_eq!(
+            tip.title_color,
+            Some(games),
+            "the title wears its category's color"
+        );
+        assert_eq!(tip.lines.len(), 1, "just the span");
+        let apps: Vec<(&str, egui::Color32, i64)> = tip
+            .apps
+            .iter()
+            .map(|app| (app.name.as_str(), app.color, app.ms))
+            .collect();
+        assert_eq!(
+            apps,
+            [
+                ("Steam", egui::Color32::BLUE, 30_000),
+                ("Spotify", egui::Color32::RED, 14_700),
+                ("vesktop", egui::Color32::GRAY, 300),
+            ],
+            "every app used in the span, the brief one too, most time first, in its color"
+        );
+        // A stretch of one app lists it the same way.
+        let alone = [app_block(0, 30_000, "steam")];
+        let stretches = by_category(&alone, LANE_PX);
+        let tip = category_tip(
+            &stretches[0],
+            Category::Games,
+            games,
+            None,
+            chrono_tz::UTC,
+            &color_of,
+        );
+        assert_eq!(tip.title, "Games");
+        assert_eq!(tip.apps.len(), 1);
+    }
+
+    #[test]
+    fn category_totals_add_up_the_days_apps_most_first() {
+        let app = |key: &str, category, focused_ms| DayApp {
+            key: key.into(),
+            name: key.into(),
+            category,
+            focused_ms,
+            running_ms: focused_ms,
+        };
+        let apps = [
+            app("valorant", Category::Games, 50),
+            app("brave", Category::Browsers, 40),
+            app("kovaak", Category::Games, 30),
+            app("idle", Category::Media, 0),
+        ];
+        assert_eq!(
+            category_totals(&apps),
+            [(Category::Games, 80), (Category::Browsers, 40)],
+            "an app never in front counts for nothing"
+        );
+    }
+
+    /// A day like Dec 4: a session after midnight, eighteen hours not recording, an evening.
+    fn midnight_and_evening() -> (DayVm, (i64, i64)) {
+        let mut vm = day_in(
+            NaiveDate::from_ymd_opt(2026, 12, 4).unwrap(),
+            chrono_tz::UTC,
+        );
+        let day = vm.day;
+        vm.foreground = vec![
+            app_block(day.0 + 10 * MINUTE, day.0 + HOUR, "steam"),
+            block(day.0 + HOUR, day.0 + 19 * HOUR, BlockKind::Gap),
+            app_block(day.0 + 19 * HOUR, day.0 + 24 * HOUR, "brave"),
+        ];
+        (vm, day)
+    }
+
+    #[test]
+    fn active_hours_fold_a_long_recording_gap_down() {
+        let (vm, day) = midnight_and_evening();
+        let axis = Axis::folding(day, &vm.foreground, 1000.0);
+        assert_eq!(axis.folds(), [(day.0 + HOUR, day.0 + 19 * HOUR)]);
+        let share = FOLD_PX / 1000.0;
+        // The gap keeps its fixed width; the six open hours share the rest evenly.
+        let gap = axis.at(day.0 + 19 * HOUR) - axis.at(day.0 + HOUR);
+        assert!((gap - share).abs() < 1e-4, "{gap}");
+        let hour = (1.0 - share) / 6.0;
+        assert!((axis.at(day.0 + HOUR) - hour).abs() < 1e-4);
+        assert!((axis.at(day.1) - 1.0).abs() < 1e-4);
+        // Positions read back as the times they came from, inside the fold too.
+        for ms in [
+            day.0,
+            day.0 + 30 * MINUTE,
+            day.0 + 5 * HOUR,
+            day.0 + 21 * HOUR,
+            day.1,
+        ] {
+            assert!((axis.ms_at(axis.at(ms)) - ms).abs() <= 1_000, "{ms}");
+        }
+        assert!(axis.is_folded(day.0 + HOUR, day.0 + 19 * HOUR));
+        // Its scale is the open time's: six hours over the lane less the fold.
+        let (window, px) = axis.scale(1000.0);
+        assert_eq!(window, (0, 6 * HOUR));
+        assert!((px - (1000.0 - FOLD_PX)).abs() < 0.01);
+    }
+
+    #[test]
+    fn short_gaps_and_crowded_folds_stay_to_scale() {
+        let mut vm = day_in(
+            NaiveDate::from_ymd_opt(2026, 12, 4).unwrap(),
+            chrono_tz::UTC,
+        );
+        let day = vm.day;
+        vm.foreground = vec![
+            app_block(day.0 + 8 * HOUR, day.0 + 9 * HOUR, "steam"),
+            block(day.0 + 9 * HOUR, day.0 + 10 * HOUR, BlockKind::Gap),
+            app_block(day.0 + 10 * HOUR, day.0 + 11 * HOUR, "brave"),
+        ];
+        let axis = Axis::folding(day, &vm.foreground, 1000.0);
+        assert!(axis.folds().is_empty(), "an hour isn't long enough to fold");
+        // On a lane too narrow for the fold to stay small, nothing folds.
+        let (vm, day) = midnight_and_evening();
+        assert!(Axis::folding(day, &vm.foreground, 100.0).folds().is_empty());
+    }
+
+    #[test]
+    fn ticks_skip_a_folded_gap_and_space_out_for_the_open_time() {
+        let (vm, day) = midnight_and_evening();
+        let folds = [(day.0 + HOUR, day.0 + 19 * HOUR)];
+        let ticks = tick_times(day, &vm, &folds);
+        assert!(
+            ticks
+                .iter()
+                .all(|(at, _)| !(folds[0].0 < *at && *at < folds[0].1)),
+            "{ticks:?}"
+        );
+        // Six open hours tick hourly, where the whole day would tick every three hours.
+        let labels: Vec<&str> = ticks.iter().map(|(_, label)| label.as_str()).collect();
+        assert!(
+            labels.contains(&"20") && labels.contains(&"21"),
+            "{labels:?}"
+        );
+    }
+
+    #[test]
+    fn a_brief_switch_away_and_back_joins_the_apps_stretch() {
+        // 100 ms is a pixel: a 300 ms switch to Brave is 3 px, and far under two minutes.
+        let blocks = [
+            app_block(0, 4_000, "vesktop"),
+            app_block(4_000, 4_300, "brave"),
+            app_block(4_300, 9_000, "vesktop"),
+        ];
+        let stretches = bridged(&blocks, LANE_PX);
+        assert_eq!(stretches.len(), 1);
+        let stretch = &stretches[0];
+        assert_eq!((stretch.start_ms, stretch.end_ms), (0, 9_000));
+        assert_eq!(stretch.breaks, 1);
+        assert_eq!(stretch.own_ms, 8_700, "the time away isn't the app's own");
+        assert_eq!(stretch.away, [(blocks[1].name.clone(), 300)]);
+    }
+
+    #[test]
+    fn several_brief_switches_chain_and_are_totalled() {
+        let blocks = [
+            app_block(0, 2_000, "vesktop"),
+            app_block(2_000, 2_100, "brave"),
+            app_block(2_100, 4_000, "vesktop"),
+            block(4_000, 4_300, BlockKind::Desktop),
+            app_block(4_300, 4_400, "brave"),
+            app_block(4_400, 6_000, "vesktop"),
+        ];
+        let stretches = bridged(&blocks, LANE_PX);
+        assert_eq!(stretches.len(), 1);
+        assert_eq!(stretches[0].breaks, 2);
+        assert_eq!(
+            stretches[0].away,
+            [("Desktop".to_owned(), 300), (blocks[1].name.clone(), 200)],
+            "most time away first, the desktop by name"
+        );
+    }
+
+    #[test]
+    fn a_real_session_between_keeps_its_boundaries_however_far_zoomed_out() {
+        // Seven minutes of another app between two of one: under a pixel on a lane this
+        // narrow, but well over the two-minute limit.
+        let minutes = |m: i64| m * MINUTE;
+        let blocks = [
+            app_block(0, minutes(30), "steam"),
+            app_block(minutes(30), minutes(37), "brave"),
+            app_block(minutes(37), minutes(60), "steam"),
+        ];
+        let window = (0, 24 * HOUR);
+        let refs: Vec<&BlockVm> = blocks.iter().collect();
+        assert_eq!(
+            bridge_brief_switches(&refs, window, 100.0, |a, b| a.key == b.key).len(),
+            3
+        );
+    }
+
+    #[test]
+    fn a_switch_too_wide_at_this_zoom_or_to_another_app_isnt_bridged() {
+        // 800 ms is 8 px here: visible, so it keeps its boundary until zoomed out.
+        let blocks = [
+            app_block(0, 4_000, "vesktop"),
+            app_block(4_000, 4_800, "brave"),
+            app_block(4_800, 9_000, "vesktop"),
+        ];
+        assert_eq!(bridged(&blocks, LANE_PX).len(), 3);
+        assert_eq!(
+            bridged(&blocks, LANE_PX / 4.0).len(),
+            1,
+            "zoomed out it is brief"
+        );
+        // Away and on to another app: nothing comes back, so nothing joins.
+        let onward = [
+            app_block(0, 4_000, "vesktop"),
+            app_block(4_000, 4_300, "brave"),
+            app_block(4_300, 9_000, "spotify"),
+        ];
+        assert_eq!(bridged(&onward, LANE_PX).len(), 3);
+    }
+
+    #[test]
+    fn pauses_and_recording_gaps_are_never_bridged() {
+        for kind in [BlockKind::Paused, BlockKind::Gap] {
+            let blocks = [
+                app_block(0, 4_000, "vesktop"),
+                block(4_000, 4_100, kind),
+                app_block(4_100, 9_000, "vesktop"),
+            ];
+            assert_eq!(bridged(&blocks, LANE_PX).len(), 3, "{kind:?}");
+        }
     }
 
     #[test]
@@ -1178,7 +1595,7 @@ mod tests {
         assert_eq!(items.len(), 3);
         assert!(matches!(&items[0], LaneItem::Run(run) if run.switches == 2));
         assert!(
-            matches!(&items[1], LaneItem::Block(block) if block.key.as_deref() == Some("spotify"))
+            matches!(&items[1], LaneItem::Block(block) if block.first.key.as_deref() == Some("spotify"))
         );
         assert!(matches!(&items[2], LaneItem::Block(block) if block.start_ms == 10_200));
     }
@@ -1258,42 +1675,66 @@ mod tests {
     }
 
     #[test]
-    fn app_slots_stay_with_an_app_across_days_and_run_out_to_grey() {
-        let mut assigned = std::collections::BTreeMap::new();
-        let first_day = vec![
-            day_app("steam", "Steam", 50),
-            day_app("code", "Code", 40),
+    fn day_colors_come_from_icons_and_keep_apart() {
+        use crate::dashboard::icon_color::{Tone, lane_color};
+        let blue = Tone {
+            hue: 250.0,
+            lightness: 0.6,
+        };
+        let green = Tone {
+            hue: 145.0,
+            lightness: 0.6,
+        };
+        let apps = vec![
+            day_app("steam", "Steam", 20),
+            day_app("code", "Code", 90),
+            day_app("spotify", "Spotify", 30),
             day_app("notes", "Notes", 0),
+            day_app("terminal", "Terminal", 10),
         ];
-        assign_app_slots(&mut assigned, &first_day);
-        assert_eq!(assigned.get("steam"), Some(&0), "first seen, first slot");
-        assert_eq!(assigned.get("code"), Some(&1));
+        let tone = |key: &str| match key {
+            "steam" | "code" => Some(blue),
+            "spotify" => Some(green),
+            _ => None,
+        };
+        let palette = day_palette(&apps, |_| None, tone);
         assert_eq!(
-            assigned.get("notes"),
-            None,
+            palette["code"],
+            lane_color(blue),
+            "the most used keeps its icon's color"
+        );
+        assert_eq!(palette["spotify"], lane_color(green));
+        assert_ne!(
+            palette["steam"], palette["code"],
+            "a second blue is shaded apart"
+        );
+        assert!(
+            palette.contains_key("terminal"),
+            "a grey icon gets a palette color while one is free"
+        );
+        assert!(
+            !palette.contains_key("notes"),
             "an app never in front gets none"
         );
-        // The next day ranks them the other way round and adds more apps than slots remain.
-        let next_day = vec![
-            day_app("code", "Code", 90),
-            day_app("mail", "Mail", 30),
-            day_app("steam", "Steam", 20),
-            day_app("brave", "Brave", 20),
-            day_app("vesktop", "Vesktop", 10),
-            day_app("spotify", "Spotify", 5),
-        ];
-        assign_app_slots(&mut assigned, &next_day);
-        assert_eq!(assigned.get("steam"), Some(&0), "slots never move");
-        assert_eq!(assigned.get("code"), Some(&1));
-        assert_eq!(assigned.get("mail"), Some(&2));
-        assert_eq!(
-            assigned.get("brave"),
-            Some(&3),
-            "a tie goes to the name first"
+    }
+
+    #[test]
+    fn a_picked_color_wins_and_icon_colors_keep_clear_of_it() {
+        use crate::dashboard::icon_color::{Tone, lane_color};
+        let blue = Tone {
+            hue: 250.0,
+            lightness: 0.6,
+        };
+        let apps = vec![day_app("code", "Code", 90), day_app("steam", "Steam", 20)];
+        // Steam, the less used, has Code's icon blue picked for it.
+        let picked = |key: &str| (key == "steam").then(|| lane_color(blue));
+        let palette = day_palette(&apps, picked, |_| Some(blue));
+        assert_eq!(palette["steam"], lane_color(blue), "picked colors are kept");
+        assert_ne!(
+            palette["code"],
+            lane_color(blue),
+            "Code is shaded away from it"
         );
-        assert_eq!(assigned.get("vesktop"), Some(&4));
-        assert_eq!(assigned.get("spotify"), None, "beyond the palette is grey");
-        assert_eq!(assigned.len(), Tokens::APP_PALETTE.len());
     }
 
     #[test]

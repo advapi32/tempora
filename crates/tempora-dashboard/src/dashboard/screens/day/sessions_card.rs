@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use chrono_tz::Tz;
-use eframe::egui::{self, Align, Color32, Id, Response, Ui};
+use eframe::egui::{self, Align, Color32, FontId, Id, Response, Ui};
 use tempora::model::Category;
 
 use crate::dashboard::format;
@@ -110,9 +110,12 @@ fn session_row(
     let app = session.app();
     let range = span_label(session.start_ms, session.end_ms, context.zone, "%H:%M");
     let length = format::duration(session.end_ms - session.start_ms);
-    let title = match (session.mixed, session.apps.get(1)) {
-        (true, Some(second)) => format!("{} + {}", app.name, second.name),
-        _ => app.name.clone(),
+    // A mixed session names its second app after the first, quieter: what the session was
+    // mostly about reads first.
+    let second = session.apps.get(1).filter(|_| session.mixed);
+    let title = match second {
+        Some(second) => format!("{} + {}", app.name, second.name),
+        None => app.name.clone(),
     };
     let detail = session_detail(session);
     let category = app
@@ -121,7 +124,8 @@ fn session_row(
         .and_then(|key| context.categories.get(key))
         .copied()
         .unwrap_or(Category::Other);
-    // The session's time per app, most first, in the apps' lane colors.
+    // The session's time per app, most first, in the apps' colors: shown in the bar while the
+    // row is hovered, and always in the bar's tooltip.
     let total: i64 = session.apps.iter().map(|app| app.ms).sum::<i64>().max(1);
     let segments: Vec<(Color32, f32)> = session
         .apps
@@ -132,6 +136,29 @@ fn session_row(
                 None => colors.fg_subtle,
             };
             (color, app.ms as f32 / total as f32)
+        })
+        .collect();
+    // Otherwise the bar shows the session's time per category, in the lane's colors.
+    let mut by_category: Vec<(Option<Category>, i64)> = Vec::new();
+    for part in &session.apps {
+        let category = part.key.as_ref().map(|key| {
+            context
+                .categories
+                .get(key)
+                .copied()
+                .unwrap_or(Category::Other)
+        });
+        match by_category.iter_mut().find(|(seen, _)| *seen == category) {
+            Some(entry) => entry.1 += part.ms,
+            None => by_category.push((category, part.ms)),
+        }
+    }
+    by_category.sort_by_key(|(_, ms)| std::cmp::Reverse(*ms));
+    let category_segments: Vec<(Color32, f32)> = by_category
+        .iter()
+        .map(|(category, ms)| {
+            let color = category.map_or(colors.fg_subtle, |category| colors.category(category));
+            (color, *ms as f32 / total as f32)
         })
         .collect();
     let label = format!(
@@ -163,25 +190,35 @@ fn session_row(
         Align::Min,
     );
     card::icon(ui, cells[1], app.key.as_deref(), &app.name, category);
-    let reserve = if session.mixed {
-        card::tag_width(ui, "Mixed") + 8.0
-    } else {
-        0.0
-    };
-    let title_cell = cells[2].with_max_x((cells[2].right() - reserve).max(cells[2].left()));
-    let title_rect = card::text(
+    let name_rect = card::text(
         ui,
-        title_cell,
+        cells[2],
         y,
-        &title,
+        &app.name,
         Tokens::medium(Tokens::BODY),
         colors.fg,
         Align::Min,
     );
-    if session.mixed {
-        card::tag(ui, title_rect.right() + 8.0, y, "Mixed");
+    if let Some(second) = second {
+        let rest = cells[2].with_min_x((name_rect.right() + 6.0).min(cells[2].right()));
+        if rest.width() >= 24.0 {
+            card::text(
+                ui,
+                rest,
+                y,
+                &format!("· {}", second.name),
+                FontId::proportional(Tokens::BODY),
+                colors.fg_muted,
+                Align::Min,
+            );
+        }
     }
-    card::bar(ui, cells[3], &segments);
+    let shown = if response.hovered() {
+        &segments
+    } else {
+        &category_segments
+    };
+    card::bar(ui, cells[3], &fold_slivers(shown, colors.fg_subtle));
     // Over the bar, its breakdown follows the pointer.
     let bar_area =
         egui::Rect::from_center_size(cells[3].center(), egui::vec2(cells[3].width(), 20.0));
@@ -215,6 +252,28 @@ fn session_row(
             .filter(|action| !matches!(action, DayAction::OpenApp(_))),
         _ => None,
     }
+}
+
+/// Bar segments under this share of a session fold into one tail, so a few seconds in
+/// another app don't paint a confetti of slivers at the bar's end.
+const SLIVER_SHARE: f32 = 0.05;
+
+/// `segments` with those under `SLIVER_SHARE` folded into one `tail` colored segment at the
+/// end. A single small segment keeps its own color.
+fn fold_slivers(segments: &[(Color32, f32)], tail: Color32) -> Vec<(Color32, f32)> {
+    let (kept, small): (Vec<_>, Vec<_>) = segments
+        .iter()
+        .partition(|(_, share)| *share >= SLIVER_SHARE);
+    if small.len() < 2 {
+        return segments.to_vec();
+    }
+    kept.into_iter()
+        .copied()
+        .chain(std::iter::once((
+            tail,
+            small.iter().map(|(_, share)| share).sum(),
+        )))
+        .collect()
 }
 
 /// Most apps a mix tooltip lists before "+N more".
@@ -300,5 +359,32 @@ pub(super) fn row_action(ui: &Ui, row: &Response, key: &str, online: bool) -> Op
         Some(DayAction::Edit(key.to_owned()))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slivers_fold_into_one_tail_but_a_lone_one_keeps_its_color() {
+        let (red, blue, green, pink, tail) = (
+            Color32::RED,
+            Color32::BLUE,
+            Color32::GREEN,
+            Color32::from_rgb(255, 0, 255),
+            Color32::GRAY,
+        );
+        let folded = fold_slivers(
+            &[(red, 0.7), (blue, 0.24), (green, 0.04), (pink, 0.02)],
+            tail,
+        );
+        assert_eq!(folded.len(), 3);
+        assert_eq!(&folded[..2], [(red, 0.7), (blue, 0.24)]);
+        assert_eq!(folded[2].0, tail);
+        assert!((folded[2].1 - 0.06).abs() < 1e-6);
+        // One small segment alone stays itself: a tail of one would only hide its color.
+        let lone = [(red, 0.97), (green, 0.03)];
+        assert_eq!(fold_slivers(&lone, tail), lone);
     }
 }

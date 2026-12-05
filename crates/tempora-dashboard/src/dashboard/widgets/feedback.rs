@@ -174,19 +174,25 @@ pub(in crate::dashboard) enum ToastAction {
     Undo,
 }
 
+/// The toast in the window's bottom-right corner, `rise` points below its resting place and
+/// drawn at `opacity`, so the caller can move it in and fade it out.
 pub(in crate::dashboard) fn toast(
     ctx: &Context,
     id: egui::Id,
     message: &str,
     error: bool,
     undo: Option<&str>,
+    rise: f32,
+    opacity: f32,
 ) -> Option<ToastAction> {
     const INSET: f32 = 20.0;
     let mut result = None;
     egui::Area::new(id)
         .order(egui::Order::Foreground)
-        .anchor(Align2::RIGHT_BOTTOM, vec2(-INSET, -INSET))
+        .anchor(Align2::RIGHT_BOTTOM, vec2(-INSET, -INSET + rise))
+        .fade_in(false)
         .show(ctx, |ui| {
+            ui.multiply_opacity(opacity);
             result = toast_body(ui, message, error, undo);
         });
     result

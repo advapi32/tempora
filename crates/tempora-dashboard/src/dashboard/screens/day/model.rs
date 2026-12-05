@@ -207,12 +207,134 @@ pub(in crate::dashboard) fn day_vm(report: &Report, date: NaiveDate, zone: Tz) -
 /// Foreground app blocks narrower than this, with gaps this small, merge into one run.
 pub(super) const SLIVER_PX: f32 = 4.0;
 
+/// A time away from an app that ends back in the same app reads as part of its stretch when
+/// it is narrower than this at the lane's zoom (so zooming in shows it again)…
+pub(super) const BRIEF_PX: f32 = 6.0;
+/// …and shorter than this, so a real session in between, like seven minutes of coding
+/// between two games, keeps its own boundary however far the lane is zoomed out.
+pub(super) const BRIEF_MAX: i64 = 2 * MINUTE;
+
+/// A stretch on the lane: a block, or several blocks of the same thing (one app, or apps of
+/// one category) joined across what came between them: nothing, or a brief time away that
+/// ended back in the same thing. Other blocks are stretches of one.
+pub(super) struct Stretch<'a> {
+    /// The stretch's first block: its app, kind and name.
+    pub(super) first: &'a BlockVm,
+    pub(super) start_ms: i64,
+    pub(super) end_ms: i64,
+    /// What took over during the times away, by time (most first, ties in order of first
+    /// appearance), with "Desktop" for the desktop. Empty for a single block.
+    pub(super) away: Vec<(String, i64)>,
+    /// How many times the app was left and came back.
+    pub(super) breaks: usize,
+    /// The time in the stretch's own blocks, without the times away.
+    pub(super) own_ms: i64,
+    /// The apps of its own blocks by time, most first (ties in order of first appearance):
+    /// each app's first block and its time in the stretch.
+    pub(super) apps: Vec<(&'a BlockVm, i64)>,
+}
+
+impl<'a> Stretch<'a> {
+    /// A block as a stretch of its own.
+    pub(super) fn single(block: &'a BlockVm) -> Self {
+        Self {
+            first: block,
+            start_ms: block.start_ms,
+            end_ms: block.end_ms,
+            away: Vec::new(),
+            breaks: 0,
+            own_ms: block.end_ms - block.start_ms,
+            apps: vec![(block, block.end_ms - block.start_ms)],
+        }
+    }
+
+    /// The app with the most time in the stretch.
+    pub(super) fn dominant(&self) -> &'a BlockVm {
+        self.apps.first().map_or(self.first, |(block, _)| *block)
+    }
+}
+
+/// Joins each app block to the next app block that is `same` as it (the same app, or an app
+/// of the same category) when everything between them is a brief time away: under
+/// `BRIEF_PX` wide at this zoom and under `BRIEF_MAX` long, with no pause or recording gap in
+/// it. Blocks that follow one another directly join the same way. Switching to something
+/// else for longer keeps both boundaries. `blocks` are in time order; every block ends up in
+/// exactly one stretch.
+pub(super) fn bridge_brief_switches<'a>(
+    blocks: &[&'a BlockVm],
+    window: (i64, i64),
+    lane_px: f32,
+    same: impl Fn(&BlockVm, &BlockVm) -> bool,
+) -> Vec<Stretch<'a>> {
+    let span = (window.1 - window.0).max(1) as f32;
+    let px = |ms: i64| ms as f32 / span * lane_px;
+    let brief = |ms: i64| ms < BRIEF_MAX && px(ms) < BRIEF_PX;
+    let mut stretches = Vec::new();
+    let mut index = 0;
+    while index < blocks.len() {
+        let first = blocks[index];
+        let mut stretch = Stretch::single(first);
+        index += 1;
+        if first.kind == BlockKind::App {
+            // Look past what came next for the same app, while the time away stays brief.
+            'extend: loop {
+                let mut ahead = index;
+                while ahead < blocks.len() {
+                    let next = blocks[ahead];
+                    if !brief(next.start_ms - stretch.end_ms)
+                        || matches!(next.kind, BlockKind::Paused | BlockKind::Gap)
+                    {
+                        break 'extend;
+                    }
+                    if next.kind == BlockKind::App && same(first, next) {
+                        for between in &blocks[index..ahead] {
+                            let name = match between.kind {
+                                BlockKind::Desktop => "Desktop",
+                                _ => between.name.as_str(),
+                            };
+                            let ms = between.end_ms - between.start_ms;
+                            match stretch.away.iter_mut().find(|(seen, _)| seen == name) {
+                                Some(entry) => entry.1 += ms,
+                                None => stretch.away.push((name.to_owned(), ms)),
+                            }
+                        }
+                        let ms = next.end_ms - next.start_ms;
+                        match stretch
+                            .apps
+                            .iter_mut()
+                            .find(|(seen, _)| seen.key == next.key)
+                        {
+                            Some(app) => app.1 += ms,
+                            None => stretch.apps.push((next, ms)),
+                        }
+                        // Only a time away counts as a break; meeting blocks just continue.
+                        if ahead > index || next.start_ms > stretch.end_ms {
+                            stretch.breaks += 1;
+                        }
+                        stretch.end_ms = next.end_ms;
+                        stretch.own_ms += ms;
+                        index = ahead + 1;
+                        continue 'extend;
+                    }
+                    ahead += 1;
+                }
+                break;
+            }
+            stretch.away.sort_by_key(|(_, ms)| std::cmp::Reverse(*ms));
+            stretch.apps.sort_by_key(|(_, ms)| std::cmp::Reverse(*ms));
+        }
+        stretches.push(stretch);
+    }
+    stretches
+}
+
 /// Apps named in a merged run's description before "+N more".
 pub(super) const RUN_APPS_SHOWN: usize = 4;
 
-/// A foreground lane item: a block as it is, or a run of slivers merged into one.
+/// A foreground lane item: an app's stretch (a block, or blocks joined across brief times
+/// away), or a run of slivers merged into one.
 pub(super) enum LaneItem<'a> {
-    Block(&'a BlockVm),
+    Block(Stretch<'a>),
     Run(SliverRun<'a>),
 }
 
@@ -227,47 +349,49 @@ pub(super) struct SliverRun<'a> {
     pub(super) apps: Vec<(String, i64)>,
 }
 
-/// Merges runs of adjacent app blocks that would each be narrower than `min_px` (and whose gaps
-/// are under `min_px`) into one run. Gap, paused and desktop blocks break runs and are never
-/// merged, and a lone narrow block stays as it is. `blocks` are in time order.
+/// Merges runs of adjacent app stretches that would each be narrower than `min_px` (and
+/// whose gaps are under `min_px`) into one run. Gap, paused and desktop blocks break runs and
+/// are never merged, and a lone narrow stretch stays as it is. `stretches` are in time order.
 pub(super) fn merge_slivers<'a>(
-    blocks: &[&'a BlockVm],
+    stretches: Vec<Stretch<'a>>,
     window: (i64, i64),
     lane_px: f32,
     min_px: f32,
 ) -> Vec<LaneItem<'a>> {
     let span = (window.1 - window.0).max(1) as f32;
     let px = |ms: i64| ms as f32 / span * lane_px;
-    let is_sliver = |block: &BlockVm| {
-        matches!(block.kind, BlockKind::App) && px(block.end_ms - block.start_ms) < min_px
+    let is_sliver = |stretch: &Stretch| {
+        matches!(stretch.first.kind, BlockKind::App)
+            && px(stretch.end_ms - stretch.start_ms) < min_px
     };
     let mut items = Vec::new();
-    let mut index = 0;
-    while index < blocks.len() {
-        let mut end = index + 1;
-        if is_sliver(blocks[index]) {
-            while end < blocks.len()
-                && is_sliver(blocks[end])
-                && px(blocks[end].start_ms - blocks[end - 1].end_ms) < min_px
-            {
-                end += 1;
+    let mut stretches = stretches.into_iter().peekable();
+    while let Some(stretch) = stretches.next() {
+        let mut run = vec![stretch];
+        if is_sliver(&run[0]) {
+            while let Some(next) = stretches.next_if(|next| {
+                let last = run.last().expect("a run starts with one stretch");
+                is_sliver(next) && px(next.start_ms - last.end_ms) < min_px
+            }) {
+                run.push(next);
             }
         }
-        if end - index >= 2 {
-            items.push(LaneItem::Run(sliver_run(&blocks[index..end])));
+        if run.len() >= 2 {
+            items.push(LaneItem::Run(sliver_run(&run)));
         } else {
-            items.push(LaneItem::Block(blocks[index]));
+            items.extend(run.into_iter().map(LaneItem::Block));
         }
-        index = end;
     }
     items
 }
 
-/// Totals a run's time per app. Callers pass at least two blocks.
-pub(super) fn sliver_run<'a>(blocks: &[&'a BlockVm]) -> SliverRun<'a> {
+/// Totals a run's time per app. Callers pass at least two stretches.
+pub(super) fn sliver_run<'a>(stretches: &[Stretch<'a>]) -> SliverRun<'a> {
     let mut apps: Vec<(&'a BlockVm, i64)> = Vec::new();
-    for block in blocks {
-        let ms = block.end_ms - block.start_ms;
+    for (block, ms) in stretches
+        .iter()
+        .flat_map(|stretch| stretch.apps.iter().copied())
+    {
         match apps.iter_mut().find(|(first, _)| first.key == block.key) {
             Some(app) => app.1 += ms,
             None => apps.push((block, ms)),
@@ -283,10 +407,10 @@ pub(super) fn sliver_run<'a>(blocks: &[&'a BlockVm]) -> SliverRun<'a> {
     let mut by_time = apps.clone();
     by_time.sort_by_key(|(_, ms)| std::cmp::Reverse(*ms));
     SliverRun {
-        start_ms: blocks[0].start_ms,
-        end_ms: blocks[blocks.len() - 1].end_ms,
+        start_ms: stretches[0].start_ms,
+        end_ms: stretches[stretches.len() - 1].end_ms,
         dominant: dominant.0,
-        switches: blocks.len(),
+        switches: stretches.len(),
         apps: by_time
             .into_iter()
             .map(|(first, ms)| (first.name.clone(), ms))
@@ -294,42 +418,58 @@ pub(super) fn sliver_run<'a>(blocks: &[&'a BlockVm]) -> SliverRun<'a> {
     }
 }
 
-/// Gives each app first seen in front a palette slot of its own, kept from then on. Slots go
-/// out in order while free ones remain; apps seen the same day are taken most focused first,
-/// ties by name. Once the palette is used up, new apps get none and stay grey.
-pub(in crate::dashboard) fn assign_app_slots(
-    assigned: &mut std::collections::BTreeMap<String, usize>,
+/// Each app's Timeline color on the day. An app with a color picked in Edit app keeps it.
+/// The rest take their icons' colors by the same-day rule (`icon_color::day_colors`): most
+/// focused first, ties by name, each kept apart from the colors already given, picked ones
+/// included. Apps the rule leaves grey, and apps never in front, have none: the Timeline
+/// shows them in grey as "Other".
+pub(in crate::dashboard) fn day_palette(
     apps: &[DayApp],
-) {
-    let mut new: Vec<&DayApp> = apps
-        .iter()
-        .filter(|app| app.focused_ms > 0 && !assigned.contains_key(&app.key))
-        .collect();
-    new.sort_by(|a, b| {
+    picked: impl Fn(&str) -> Option<eframe::egui::Color32>,
+    tone: impl Fn(&str) -> Option<crate::dashboard::icon_color::Tone>,
+) -> HashMap<String, eframe::egui::Color32> {
+    use crate::dashboard::icon_color::{self, DayShade};
+    let mut palette = HashMap::new();
+    let mut automatic: Vec<&DayApp> = Vec::new();
+    for app in apps.iter().filter(|app| app.focused_ms > 0) {
+        match picked(&app.key) {
+            Some(color) => {
+                palette.insert(app.key.clone(), color);
+            }
+            None => automatic.push(app),
+        }
+    }
+    automatic.sort_by(|a, b| {
         b.focused_ms
             .cmp(&a.focused_ms)
             .then_with(|| a.name.cmp(&b.name))
             .then_with(|| a.key.cmp(&b.key))
     });
-    for app in new {
-        let Some(slot) =
-            (0..Tokens::APP_PALETTE.len()).find(|slot| !assigned.values().any(|used| used == slot))
-        else {
-            return;
-        };
-        assigned.insert(app.key.clone(), slot);
+    let taken: Vec<eframe::egui::Color32> = palette.values().copied().collect();
+    let tones: Vec<_> = automatic.iter().map(|app| tone(&app.key)).collect();
+    let colors = icon_color::day_colors(&tones, &taken, &Tokens::APP_PALETTE, Tokens::APP_OTHER);
+    for (app, (color, shade)) in automatic.into_iter().zip(colors) {
+        if shade != DayShade::Other {
+            palette.insert(app.key.clone(), color);
+        }
     }
+    palette
 }
 
-/// Focused time of the apps outside the palette.
-pub(super) fn other_focus_ms(
-    apps: &[DayApp],
-    palette: &HashMap<String, eframe::egui::Color32>,
-) -> i64 {
-    apps.iter()
-        .filter(|app| !palette.contains_key(&app.key))
-        .map(|app| app.focused_ms)
-        .sum()
+/// The day's focused time by category, most first (ties in the order the apps are listed).
+pub(in crate::dashboard) fn category_totals(apps: &[DayApp]) -> Vec<(Category, i64)> {
+    let mut totals: Vec<(Category, i64)> = Vec::new();
+    for app in apps.iter().filter(|app| app.focused_ms > 0) {
+        match totals
+            .iter_mut()
+            .find(|(category, _)| *category == app.category)
+        {
+            Some(total) => total.1 += app.focused_ms,
+            None => totals.push((app.category, app.focused_ms)),
+        }
+    }
+    totals.sort_by_key(|(_, ms)| std::cmp::Reverse(*ms));
+    totals
 }
 
 /// The lane window. Active hours fits the recorded activity: floored and ceiled to 5 minutes
@@ -454,8 +594,17 @@ fn clock(instant: i64, vm: &DayVm) -> ClockTime {
 /// gives at most eight intervals. Ticks fall on whole clock times, labelled `HH:MM` under an
 /// hour's step and `HH` otherwise. On a daylight saving day a skipped time gets no tick and a
 /// repeated one gets a tick for each occurrence, so labels agree with the pointer's readout.
-pub(super) fn tick_times(window: (i64, i64), vm: &DayVm) -> Vec<(i64, String)> {
-    let span = (window.1 - window.0).max(1);
+///
+/// Folded gaps (`folds`) don't count toward the span the step is chosen for, and get no ticks
+/// inside them.
+pub(super) fn tick_times(
+    window: (i64, i64),
+    vm: &DayVm,
+    folds: &[(i64, i64)],
+) -> Vec<(i64, String)> {
+    let folded: i64 = folds.iter().map(|(start, end)| end - start).sum();
+    let span = (window.1 - window.0 - folded).max(1);
+    let inside_fold = |at: &i64| folds.iter().any(|(start, end)| start < at && at < end);
     let step = TICK_STEPS
         .into_iter()
         .find(|&step| (span + step - 1) / step <= MAX_TICK_INTERVALS)
@@ -471,7 +620,7 @@ pub(super) fn tick_times(window: (i64, i64), vm: &DayVm) -> Vec<(i64, String)> {
             };
             format::clock_instants(vm.date, reading, vm.zone)
                 .into_iter()
-                .filter(|at| (window.0..=window.1).contains(at))
+                .filter(|at| (window.0..=window.1).contains(at) && !inside_fold(at))
                 .map(move |at| (at, label.clone()))
         })
         .collect();
@@ -483,13 +632,132 @@ pub(super) fn tick_times(window: (i64, i64), vm: &DayVm) -> Vec<(i64, String)> {
 /// Tick labels across the window, at their positions in it.
 #[cfg(test)]
 pub(super) fn ticks(window: (i64, i64), vm: &DayVm) -> Vec<(f32, String)> {
-    tick_times(window, vm)
+    tick_times(window, vm, &[])
         .into_iter()
         .map(|(at, label)| (position(at, window), label))
         .collect()
 }
 
+/// A recording gap or pause at least this long folds down in the Active hours lane.
+pub(super) const FOLD_MIN: i64 = 2 * HOUR;
+/// The width a folded gap keeps on the lane, in points.
+pub(super) const FOLD_PX: f32 = 72.0;
+/// Folds never take more than this share of the lane together; past it, nothing folds.
+const FOLD_SHARE_MAX: f32 = 0.4;
+
+/// The lane's time axis over a window: linear, except that long recording gaps can fold down
+/// to a fixed width, so a short session after midnight doesn't squeeze the evening into a
+/// corner. Positions run from 0 at the window's start to 1 at its end.
+pub(super) struct Axis {
+    window: (i64, i64),
+    /// Folded stretches, in time order, inside the window.
+    folds: Vec<(i64, i64)>,
+    /// The lane share each fold keeps.
+    fold_share: f32,
+}
+
+impl Axis {
+    pub(super) fn linear(window: (i64, i64)) -> Self {
+        Self {
+            window,
+            folds: Vec::new(),
+            fold_share: 0.0,
+        }
+    }
+
+    /// An axis that folds every recording gap or pause of `FOLD_MIN` or longer in `blocks`
+    /// (clipped to `window`) down to `FOLD_PX` of a `lane_px` wide lane.
+    pub(super) fn folding(window: (i64, i64), blocks: &[BlockVm], lane_px: f32) -> Self {
+        let mut folds: Vec<(i64, i64)> = blocks
+            .iter()
+            .filter(|block| matches!(block.kind, BlockKind::Gap | BlockKind::Paused))
+            .filter_map(|block| clip(block.start_ms, block.end_ms, window))
+            .filter(|(start, end)| end - start >= FOLD_MIN)
+            .collect();
+        folds.sort_unstable();
+        let fold_share = (FOLD_PX / lane_px.max(1.0)).min(1.0);
+        let folded: i64 = folds.iter().map(|(start, end)| end - start).sum();
+        if folds.is_empty()
+            || fold_share * folds.len() as f32 > FOLD_SHARE_MAX
+            || folded >= window.1 - window.0
+        {
+            return Self::linear(window);
+        }
+        Self {
+            window,
+            folds,
+            fold_share,
+        }
+    }
+
+    pub(super) fn folds(&self) -> &[(i64, i64)] {
+        &self.folds
+    }
+
+    /// Whether the stretch from `start` to `end` is (one of) the folded gaps.
+    pub(super) fn is_folded(&self, start: i64, end: i64) -> bool {
+        self.folds
+            .iter()
+            .any(|(from, to)| start <= *from && end >= *to)
+    }
+
+    /// The window's time outside the folds.
+    fn open_ms(&self) -> i64 {
+        let folded: i64 = self.folds.iter().map(|(start, end)| end - start).sum();
+        (self.window.1 - self.window.0 - folded).max(1)
+    }
+
+    /// The lane share outside the folds.
+    fn open_share(&self) -> f32 {
+        1.0 - self.fold_share * self.folds.len() as f32
+    }
+
+    /// A window and lane width with the unfolded part's scale, for measuring how wide a span
+    /// of open time is drawn: `px = ms / span(window) * lane_px`.
+    pub(super) fn scale(&self, lane_px: f32) -> ((i64, i64), f32) {
+        ((0, self.open_ms()), lane_px * self.open_share())
+    }
+
+    /// Where `ms` falls on the lane.
+    pub(super) fn at(&self, ms: i64) -> f32 {
+        let per_ms = self.open_share() / self.open_ms() as f32;
+        let (mut at, mut from) = (0.0, self.window.0);
+        for &(start, end) in &self.folds {
+            if ms <= start {
+                break;
+            }
+            at += (start - from) as f32 * per_ms;
+            if ms < end {
+                return at + (ms - start) as f32 / (end - start) as f32 * self.fold_share;
+            }
+            at += self.fold_share;
+            from = end;
+        }
+        at + (ms - from) as f32 * per_ms
+    }
+
+    /// The time at lane position `at`: the inverse of `at`.
+    pub(super) fn ms_at(&self, at: f32) -> i64 {
+        let per_ms = self.open_share() / self.open_ms() as f32;
+        let (mut edge, mut from) = (0.0_f32, self.window.0);
+        for &(start, end) in &self.folds {
+            let fold_at = edge + (start - from) as f32 * per_ms;
+            if at <= fold_at {
+                break;
+            }
+            if at < fold_at + self.fold_share {
+                let into = (at - fold_at) / self.fold_share;
+                return start + ((end - start) as f64 * f64::from(into)).round() as i64;
+            }
+            edge = fold_at + self.fold_share;
+            from = end;
+        }
+        from + (f64::from(at - edge) / f64::from(per_ms)).round() as i64
+    }
+}
+
 /// Where `ms` falls in `window`, 0 at its start and 1 at its end.
+#[cfg(test)]
 pub(super) fn position(ms: i64, window: (i64, i64)) -> f32 {
     ((ms - window.0) as f64 / (window.1 - window.0).max(1) as f64) as f32
 }

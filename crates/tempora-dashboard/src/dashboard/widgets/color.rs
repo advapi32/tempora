@@ -159,11 +159,12 @@ pub(in crate::dashboard) fn color_field(
             format!("{label}, {hex}"),
         )
     });
-    let fill = if response.hovered() || open {
-        colors.control_hover
+    let hover = if open {
+        1.0
     } else {
-        colors.control
+        super::motion::hover(ui.ctx(), &response)
     };
+    let fill = colors.control.lerp_to_gamma(colors.control_hover, hover);
     let painter = ui.painter();
     painter.rect(
         rect,
@@ -215,11 +216,12 @@ pub(in crate::dashboard) fn color_chip(
     } else {
         format!("{hint} {hex}")
     });
-    let fill = if response.hovered() || open {
-        colors.control_hover
+    let hover = if open {
+        1.0
     } else {
-        colors.control
+        super::motion::hover(ui.ctx(), &response)
     };
+    let fill = colors.control.lerp_to_gamma(colors.control_hover, hover);
     let painter = ui.painter();
     painter.rect(
         rect,
@@ -501,10 +503,9 @@ pub(in crate::dashboard) fn theme_tile(
     }
     let ring = if selected {
         Stroke::new(2.0, colors.fg)
-    } else if response.hovered() {
-        Stroke::new(1.0, colors.fg_subtle)
     } else {
-        Stroke::new(1.0, colors.border)
+        let hover = super::motion::hover(ui.ctx(), &response);
+        Stroke::new(1.0, colors.border.lerp_to_gamma(colors.fg_subtle, hover))
     };
     painter.rect_stroke(preview, TILE_RADIUS, ring, StrokeKind::Inside);
     let text_color = if selected { colors.fg } else { colors.fg_muted };

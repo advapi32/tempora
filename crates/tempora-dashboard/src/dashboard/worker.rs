@@ -77,7 +77,12 @@ pub(super) enum Update {
     Done(ControlKind, Result<&'static str, String>),
     Exported(Result<PathBuf, String>),
     BackedUp(Result<PathBuf, String>),
-    Icon(String, Option<egui::ColorImage>),
+    /// An app's icon and the tone its color comes from (`None`: no icon, or a grey one).
+    Icon(
+        String,
+        Option<egui::ColorImage>,
+        Option<super::icon_color::Tone>,
+    ),
     Version(Option<i64>),
     Covered(NaiveDate, Option<HashSet<NaiveDate>>),
 }
@@ -256,28 +261,12 @@ impl Worker {
                 Update::Version(version.ok())
             }
             Job::Icon(key) => {
-                let image = self
-                    .icon_candidates(&key)
-                    .iter()
-                    .find_map(|path| icons::extract(path))
-                    .or_else(|| {
-                        // Store apps often have no usable icon in their executables; ask the
-                        // shell for the one the Start menu shows.
-                        std::iter::once(key.clone())
-                            .chain(
-                                self.store()
-                                    .and_then(|store| {
-                                        store.source_keys(&key).map_err(|e| e.to_string())
-                                    })
-                                    .unwrap_or_default(),
-                            )
-                            .find_map(|source| {
-                                AppKey::parse(&source)
-                                    .package()
-                                    .and_then(icons::package_icon)
-                            })
-                    });
-                Update::Icon(key, image)
+                let image = self.icon(&key);
+                let tone = image
+                    .as_ref()
+                    .and_then(super::icon_color::dominant)
+                    .map(|color| color.tone());
+                Update::Icon(key, image, tone)
             }
             Job::DeletePreview(key) => {
                 let preview = self
@@ -286,6 +275,69 @@ impl Worker {
                 Update::DeletePreview(key, preview)
             }
         }
+    }
+
+    /// An app's icon: from its recorded executables and the ones it is known to install,
+    /// else, for a Store app, the one the Start menu shows.
+    pub(super) fn icon(&mut self, key: &str) -> Option<egui::ColorImage> {
+        let key = key.to_owned();
+        self.icon_candidates(&key)
+            .iter()
+            .find_map(|path| icons::extract(path))
+            .or_else(|| {
+                // Store apps often have no usable icon in their executables; ask the
+                // shell for the one the Start menu shows.
+                std::iter::once(key.clone())
+                    .chain(
+                        self.store()
+                            .and_then(|store| store.source_keys(&key).map_err(|e| e.to_string()))
+                            .unwrap_or_default(),
+                    )
+                    .find_map(|source| {
+                        AppKey::parse(&source)
+                            .package()
+                            .and_then(icons::package_icon)
+                    })
+            })
+    }
+
+    /// Of the `days` days up to `today`, the one on which the most apps had at least a minute
+    /// in front, with its report: the hardest day to color.
+    #[cfg_attr(not(debug_assertions), allow(dead_code))] // Used by the debug-only gallery.
+    pub(super) fn busiest_day(
+        &mut self,
+        today: NaiveDate,
+        days: u32,
+    ) -> Result<Option<(NaiveDate, Report)>, String> {
+        const MINUTE: i64 = 60_000;
+        let zone = self.zone;
+        let store = self.store()?;
+        let mut busiest: Option<(usize, NaiveDate, Report)> = None;
+        for back in 0..days {
+            let Some(date) = today.checked_sub_days(chrono::Days::new(back.into())) else {
+                break;
+            };
+            let report = store
+                .report(day_range(date), zone, false)
+                .map_err(|error| error.to_string())?;
+            let used = report
+                .apps
+                .iter()
+                .filter(|app| app.totals.focused_ms >= MINUTE)
+                .count();
+            if busiest.as_ref().is_none_or(|(most, ..)| used > *most) {
+                busiest = Some((used, date, report));
+            }
+        }
+        Ok(busiest
+            .filter(|(used, ..)| *used > 0)
+            .map(|(_, date, report)| (date, report)))
+    }
+
+    /// Every recorded app, as the dashboard lists them.
+    #[cfg_attr(not(debug_assertions), allow(dead_code))] // Used by the debug-only gallery.
+    pub(super) fn apps(&mut self) -> Result<Vec<tempora::model::AppIdentity>, String> {
+        self.store()?.apps().map_err(|error| error.to_string())
     }
 
     /// Executables that may carry an app's icon, best first: recorded executables of the key

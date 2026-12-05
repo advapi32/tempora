@@ -42,8 +42,15 @@ pub(in crate::dashboard) const TITLED_TABLE_BOTTOM: f32 = 10.0;
 /// Bottom padding of a header-only table card (Library).
 pub(in crate::dashboard) const PLAIN_TABLE_BOTTOM: f32 = 8.0;
 
+/// How far from a table card's border its list's scroll bar sits.
+const SCROLL_BAR_EDGE: f32 = 3.0;
+
 /// Card for a table: tighter than `card` because table cells carry their own 12 px
 /// padding. Titled tables get room for their heading; header-only tables sit close.
+///
+/// A list scrolling inside it puts its scroll bar out in the card's right margin, close to
+/// the border: it reads as the card's own, and the rows keep the full width, so their last
+/// column lines up with the heading's right edge.
 pub(in crate::dashboard) fn table_card<R>(
     ui: &mut Ui,
     titled: bool,
@@ -67,7 +74,16 @@ pub(in crate::dashboard) fn table_card<R>(
     };
     surface(colors.card, colors.border, Tokens::CARD_RADIUS, 0)
         .inner_margin(margin)
-        .show(ui, content)
+        .show(ui, |ui| {
+            // A negative outer margin moves the bar past the rows' right edge into the card's
+            // margin; the inner margin then takes up the rest of the bar's room, so the rows
+            // give up no width to it (as long as the margin is wide enough to hold it).
+            let into_margin = f32::from(margin.right) - SCROLL_BAR_EDGE;
+            let scroll = &mut ui.spacing_mut().scroll;
+            scroll.bar_outer_margin = -into_margin;
+            scroll.bar_inner_margin = (into_margin - scroll.bar_width).max(0.0);
+            content(ui)
+        })
 }
 
 pub(in crate::dashboard) struct Kpi<'a> {
@@ -364,4 +380,73 @@ pub(in crate::dashboard) fn split_card(
         rect.y_range(),
         Stroke::new(1.0, colors.border),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use eframe::egui::{Context, RawInput, Shape, vec2};
+
+    use super::*;
+
+    /// A list scrolling in a table card has its bar out in the card's margin, near the
+    /// border, and the rows keep the card's full inner width.
+    #[test]
+    fn a_table_cards_scroll_bar_sits_in_its_margin_near_the_border() {
+        let ctx = Context::default();
+        crate::dashboard::theme::setup(&ctx);
+        super::super::motion::set_enabled(&ctx, false);
+        let mut found = (Rect::NOTHING, 0.0, 0.0, Color32::TRANSPARENT);
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(RawInput::default(), |ui| {
+                ui.allocate_ui(vec2(400.0, 300.0), |ui| {
+                    ui.set_width(400.0);
+                    let card = table_card(ui, true, |ui| {
+                        let outside = ui.available_width();
+                        let area = egui::ScrollArea::vertical()
+                            .max_height(120.0)
+                            .auto_shrink([false, true]);
+                        let inside = super::super::scroll(ui, area, |ui| {
+                            for row in 0..40 {
+                                ui.label(format!("Row {row}"));
+                            }
+                            ui.available_width()
+                        })
+                        .inner;
+                        (outside, inside)
+                    });
+                    let (outside, inside) = card.inner;
+                    found = (
+                        card.response.rect,
+                        outside,
+                        inside,
+                        Tokens::get(ui).scroll_thumb,
+                    );
+                });
+            });
+            output.textures_delta.clear();
+            if found.0.is_positive() {
+                let thumb = output
+                    .shapes
+                    .iter()
+                    .rev()
+                    .find_map(|clipped| match &clipped.shape {
+                        Shape::Rect(rect) if rect.fill == found.3 => Some(rect.rect),
+                        _ => None,
+                    });
+                if let Some(thumb) = thumb {
+                    let (card, outside, inside, _) = found;
+                    assert!(
+                        (card.right() - thumb.right() - SCROLL_BAR_EDGE).abs() <= 1.5,
+                        "the bar's right edge is {SCROLL_BAR_EDGE} from the border: {card:?} {thumb:?}"
+                    );
+                    assert!(
+                        (outside - inside).abs() < 0.5,
+                        "the rows keep the full width: {outside} outside, {inside} inside"
+                    );
+                    return;
+                }
+            }
+        }
+        panic!("no scroll bar was drawn");
+    }
 }
