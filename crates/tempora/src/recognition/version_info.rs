@@ -5,6 +5,7 @@ use std::path::Path;
 /// The name fields of a file's version resource. Empty values are `None`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VersionInfo {
+    pub original_filename: Option<String>,
     pub company: Option<String>,
     pub product: Option<String>,
     pub description: Option<String>,
@@ -57,6 +58,7 @@ impl VersionSource for FileVersionSource {
             })
         };
         let info = VersionInfo {
+            original_filename: field("OriginalFilename"),
             company: field("CompanyName"),
             product: field("ProductName"),
             description: field("FileDescription"),
