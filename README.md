@@ -23,7 +23,7 @@
 
 - **Recognizes games by itself.** Tempora reads the same game list Windows uses for the Game Bar, so titles from Steam, Epic, Riot, Xbox or anywhere else show up under Games with their real names. A game installed twice counts as one.
 - **Focused and running time.** Focused time is how long an app was in front. Running time is how long it was open, including the background. Leave a game running while you read a guide in your browser, and you'll see both.
-- **A timeline of every day.** See what you used hour by hour, grouped into sessions. Quick switches to chat or the browser fold into the session around them, and sustained switching shows as one mixed session.
+- **A timeline of every day.** See what you did in stretches colored by category. Hover a stretch to see which apps you used and for how long. In **Active hours**, long gaps without recording fold down so the rest of the day has more room.
 - **A library of everything you've used,** with weekly trends, sorting and search. Rename an app, change its category or color, or tick several to group them; your edits always win over automatic recognition.
 - **Themes.** Dark, Light and six more, or your own: set a few colors and the rest of the palette follows. Category colors can be changed too, in any theme.
 - **Private by design.** No account, no cloud, no network access. Tempora never reads window titles, URLs, keystrokes or screens. You can exclude any app or pause recording from the tray.
@@ -31,7 +31,7 @@
 
 ## Screenshots
 
-**Timeline.** One day, hour by hour, with its sessions and the apps behind them.
+**Timeline.** One day, hour by hour, with its sessions and the apps behind them. Shown here in v0.5.0.
 
 ![The Timeline: a weekday with work apps in the morning and afternoon and a game in the evening, a summary of the day above, and the day's sessions and apps below](docs/screenshots/timeline.png)
 
@@ -48,7 +48,17 @@ Tempora runs on Windows 10 (1809) and Windows 11, x64. Get it from the [Releases
 - **Installer** (`Tempora-Setup-<version>-x64.exe`): installs for your account, with no administrator rights needed.
 - **Portable zip** (`Tempora-<version>-x64-portable.zip`): extract it to a folder you'll keep and run `tempora.exe`. Keep `tempora-recorder.exe` next to it.
 
-The builds aren't code-signed yet, so Microsoft Defender SmartScreen may warn you the first time. Choose **More info**, then **Run anyway**.
+### Verify your download
+
+Before you run the installer or extract the portable zip, check its SHA-256 hash in PowerShell. Replace the example path with the path to your downloaded file:
+
+```powershell
+Get-FileHash -LiteralPath 'C:\path\to\download' -Algorithm SHA256
+```
+
+Compare the `Hash` value with the `sha256:` value next to the exact file under **Assets** on the GitHub release you downloaded it from. Uppercase and lowercase letters are equivalent. If the hashes don't match, don't use the file.
+
+The builds aren't code-signed yet, so Microsoft Defender SmartScreen may still warn you even if the hash matches.
 
 ### Getting started
 
